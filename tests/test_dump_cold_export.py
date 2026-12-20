@@ -95,7 +95,7 @@ class ColdExportTests(unittest.TestCase):
     def test_choice_suffix_timestamp_and_saved_profile(self):
         self.assertEqual(
             e.EXPORT_COMPRESSION_VALUES,
-            ("none", "zip", "dump", "cold"),
+            ("none", "zip", "cold"),
         )
         self.assertEqual(e.normalize_export_compression("COL", strict=False), "none")
         self.assertEqual(e.normalize_export_compression("COLD", strict=True), "cold")
