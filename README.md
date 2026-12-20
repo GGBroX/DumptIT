@@ -3298,3 +3298,19 @@ backup locations
 The manual treats Standard format as the backward-compatible baseline and LLM format as a lossless structural extension of the same textual snapshot.
 
 ---
+
+## DUMP-READABLE/1 (`Compression = dump`)
+
+The Export compression selector offers `none`, `zip`, and `dump`. The `dump`
+option produces a plain UTF-8 `.txt` archive using the `DUMPIT-READABLE/1`
+format, with a file manifest, exact source payloads, and references for
+byte-identical duplicates. No ZIP file is produced. Exported `.txt` archives
+can be inspected by text-capable LLMs, subject to their input limits.
+
+The compression choice is saved per profile and restored with that profile;
+older `xz` profile settings continue to migrate to `zip`. The `ZIP level`
+control is enabled only for ZIP and has no effect on `none` or `dump`.
+Import and Diff automatically recognize `DUMPIT-READABLE/1` archives;
+Apply Patch is unchanged. Readable/1 accepts UTF-8 files only, and the
+export fails rather than silently transforming unsupported source encodings.
+TXT archives are not guaranteed to use fewer tokens than ordinary exports.

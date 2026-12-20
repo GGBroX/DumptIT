@@ -36,6 +36,9 @@ DEFAULT_EXCLUDE_DIRS = ".git,.vscode,.alpackages,bin,obj,node_modules,.idea,.vs,
 SECTION_APP = "app"
 PROFILE_PREFIX = "profile:"  # es: profile:Default
 APP_BATCH_SELECTED_KEY = "batch_selected_profiles"  # csv list of profile names
+APP_OPEN_PROFILES_KEY = "open_profiles"  # JSON list, in tab order
+APP_WINDOW_SIZE_KEY = "window_size"  # Width x height only; no window placement
+APP_COLLAPSED_SECTIONS_KEY = "collapsed_sections"  # JSON section list
 DIFF_TEMP_HTML_PREFIX = "dumpit_diff_"
 DIFF_TEMP_HTML_SUFFIX = ".html"
 TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
@@ -49,11 +52,22 @@ DEFAULT_EXPORT_FORMAT = EXPORT_FORMAT_STANDARD
 LLM_OUTPUT_SUFFIX = "_LLM"
 EXPORT_COMPRESSION_NONE = "none"
 EXPORT_COMPRESSION_ZIP = "zip"
-EXPORT_COMPRESSION_VALUES = (EXPORT_COMPRESSION_NONE, EXPORT_COMPRESSION_ZIP)
+EXPORT_COMPRESSION_DUMP = "dump"
+EXPORT_COMPRESSION_COLD = "cold"
+EXPORT_COMPRESSION_VALUES = (
+    EXPORT_COMPRESSION_NONE,
+    EXPORT_COMPRESSION_ZIP,
+    EXPORT_COMPRESSION_DUMP,
+    EXPORT_COMPRESSION_COLD,
+)
 DEFAULT_EXPORT_COMPRESSION = EXPORT_COMPRESSION_NONE
 DEFAULT_ZIP_LEVEL = "6"
 MAX_DUMP_DECOMPRESSED_BYTES = 1024 * 1024 * 1024
-_DUMP_COMPRESSION_SUFFIXES = (".zip", ".xz")
+_DUMP_COMPRESSION_SUFFIXES = (".zip", ".xz", ".cold")
+
+
+from dumpit_tool.readable_codec import MAGIC as DUMP_READABLE_MAGIC, encode_readable, decode_readable
+from dumpit_tool.cold_codec import MAGIC as DUMP_COLD_MAGIC, decode_cold, write_cold
 
 
 def normalize_export_compression(value: str, *, strict: bool = False) -> str:
@@ -96,7 +110,11 @@ def _with_envelope_suffix(path: Path, suffix: str) -> Path:
 def apply_export_compression_suffix(path: Path, compression: str) -> Path:
     compression = normalize_export_compression(compression, strict=True)
     base = _without_compression_suffix(path)
-    return _with_envelope_suffix(base, ".zip" if compression == EXPORT_COMPRESSION_ZIP else "")
+    suffix = {
+        EXPORT_COMPRESSION_ZIP: ".zip",
+        EXPORT_COMPRESSION_COLD: ".cold",
+    }.get(compression, "")
+    return _with_envelope_suffix(base, suffix)
 
 
 def _read_limited_dump_stream(stream) -> str:
@@ -114,7 +132,14 @@ def read_dump_text(path: Path) -> str:
     """Read plain, ZIP, and legacy XZ dumps without changing patch-file handling."""
     suffix = _dump_envelope_suffix(path)
     if not suffix:
+        archive = _read_dump_archive_bytes(path)
+        if archive is not None:
+            # Preserve the type of the user-facing reader; the structural parser
+            # uses the codec directly and does not parse these records as legacy.
+            return archive.decode("utf-8", errors="strict")
         return read_text_safely(path)
+    if suffix == ".cold":
+        raise ValueError("COLD dumps require the structured Import/Diff reader.")
     if suffix == ".xz":
         try:
             with lzma.open(path, "rb") as stream:
@@ -161,6 +186,88 @@ def _write_zip_dump_atomic(out_path: Path, content: str, level: int) -> None:
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
+
+
+def _write_readable_dump_atomic(out_path: Path, payload: bytes) -> None:
+    """Publish validated Readable/1 bytes atomically, without text-mode conversion."""
+    ensure_parent_dir(out_path)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=out_path.parent,
+                                         prefix=f".{out_path.name}.", suffix=".tmp",
+                                         delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(payload)
+        os.replace(temporary, out_path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _write_cold_dump_atomic(out_path: Path, files: dict[str, bytes]) -> None:
+    """Publish a deterministic COLD/1 archive only after a complete write."""
+    ensure_parent_dir(out_path)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=out_path.parent,
+                                         prefix=f".{out_path.name}.", suffix=".tmp",
+                                         delete=False) as handle:
+            temporary = Path(handle.name)
+            write_cold(files, handle, method="zlib")
+        os.replace(temporary, out_path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def export_cold_decoder_bundle(out_path: Path) -> None:
+    """Export a self-contained, executable Python decoder as a plain TXT file."""
+    from dumpit_tool.cold_decoder_text import DECODER_TEXT
+
+    ensure_parent_dir(out_path)
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                         dir=out_path.parent, prefix=f".{out_path.name}.",
+                                         suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+            handle.write(DECODER_TEXT)
+        os.replace(temporary, out_path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _read_dump_archive_bytes(path: Path) -> bytes | None:
+    """Detect only uncompressed Readable/1 archives; legacy handling unchanged."""
+    with path.open("rb") as handle:
+        if handle.read(len(DUMP_READABLE_MAGIC)) != DUMP_READABLE_MAGIC:
+            return None
+        data = DUMP_READABLE_MAGIC + handle.read(MAX_DUMP_DECOMPRESSED_BYTES + 1)
+    if len(data) > MAX_DUMP_DECOMPRESSED_BYTES:
+        raise ValueError("Readable archive exceeds 1 GiB input safety limit")
+    return data
+
+
+def _read_readable_files(path: Path) -> dict[str, bytes] | None:
+    if _dump_envelope_suffix(path):
+        return None
+    payload = _read_dump_archive_bytes(path)
+    return decode_readable(payload) if payload is not None else None
+
+
+def _read_cold_files(path: Path) -> dict[str, bytes] | None:
+    """Fully validate and decode COLD/1 without writing extracted files."""
+    suffix = _dump_envelope_suffix(path)
+    if suffix not in ("", ".cold"):
+        return None
+    with path.open("rb") as stream:
+        if stream.read(len(DUMP_COLD_MAGIC)) != DUMP_COLD_MAGIC:
+            if suffix == ".cold":
+                raise ValueError(f"Invalid or corrupted COLD dump: {path}")
+            return None
+        stream.seek(0)
+        return decode_cold(stream)
 
 
 def normalize_export_format(value: str, *, strict: bool = False) -> str:
@@ -3100,12 +3207,15 @@ def resolve_export_output_path(
     add_timestamp: bool,
     export_format: str = DEFAULT_EXPORT_FORMAT,
     compression: str = DEFAULT_EXPORT_COMPRESSION,
+    cold_keep_extension: bool = False,
 ) -> Path:
     raw_output_file = normalize_ui_path(raw_output_file or "")
     base_path = Path(raw_output_file).resolve() if raw_output_file else build_default_output(root, False)
     base_path = apply_export_format_output_suffix(_without_compression_suffix(base_path), export_format)
     if add_timestamp:
         base_path = add_timestamp_to_output_path(base_path)
+    if compression == EXPORT_COMPRESSION_COLD and cold_keep_extension:
+        return base_path
     return apply_export_compression_suffix(base_path, compression)
 
 
@@ -3152,12 +3262,12 @@ def _output_format_variant_bases(out_path: Path) -> tuple[Path, Path]:
 
 def build_output_exclude_files(out_path: Path, add_timestamp: bool) -> set[str]:
     base, other_base = _output_format_variant_bases(out_path)
-    # Exclude plain, ZIP and legacy XZ dumps (including Standard/LLM siblings)
-    # so switching compression modes never self-includes an older export.
+    # Exclude plain, ZIP, legacy XZ, Readable and COLD outputs, including
+    # Standard/LLM siblings, so switching modes never self-includes an export.
     variants = tuple(
         _with_envelope_suffix(path, envelope)
         for path in (base, other_base)
-        for envelope in ("", ".zip", ".xz")
+        for envelope in ("", ".zip", ".xz", ".cold")
     )
     exclude_files = {canon_path(out_path)} | {canon_path(path) for path in variants}
     if add_timestamp:
@@ -3459,16 +3569,41 @@ def export_to_file(
     export_format: str = DEFAULT_EXPORT_FORMAT,
     compression: str = DEFAULT_EXPORT_COMPRESSION,
     zip_level: int = int(DEFAULT_ZIP_LEVEL),
+    cold_keep_extension: bool = False,
 ) -> tuple[int, int]:
     compression = normalize_export_compression(compression, strict=True)
-    level = normalize_zip_level(zip_level, strict=True)
-    if _dump_envelope_suffix(out_path) != (".zip" if compression == EXPORT_COMPRESSION_ZIP else "") :
+    level = normalize_zip_level(zip_level, strict=compression == EXPORT_COMPRESSION_ZIP)
+    expected_suffix = {
+        EXPORT_COMPRESSION_ZIP: ".zip",
+        EXPORT_COMPRESSION_COLD: ".cold",
+    }.get(compression, "")
+    actual_suffix = _dump_envelope_suffix(out_path)
+    if compression == EXPORT_COMPRESSION_COLD and cold_keep_extension:
+        if actual_suffix:
+            raise ValueError("Preserved-extension COLD output must not have a compression suffix.")
+    elif actual_suffix != expected_suffix:
         raise ValueError("Export output extension must match selected compression mode.")
     if exclude_files is None:
         exclude_files = {canon_path(out_path)}
     else:
         exclude_files = set(exclude_files)
         exclude_files.add(canon_path(out_path))
+    if compression in (EXPORT_COMPRESSION_DUMP, EXPORT_COMPRESSION_COLD):
+        # Read original bytes: legacy read_text_safely() may replace encoding
+        # errors or normalize text, which violates byte-identical round-trip.
+        paths = collect_files(root, exclude_dirs, patterns, skip_binary,
+                              exclude_files=exclude_files)
+        content_by_path: dict[str, bytes] = {}
+        for path in paths:
+            rel_path = rel_posix(root, path)
+            content_by_path[rel_path] = path.read_bytes()
+        if compression == EXPORT_COMPRESSION_COLD:
+            _write_cold_dump_atomic(out_path, content_by_path)
+        else:
+            encoded = encode_readable(content_by_path)  # strict UTF-8 and safe paths
+            _write_readable_dump_atomic(out_path, encoded)
+        return len(content_by_path), 0
+
     entries, skipped = collect_export_entries(
         root=root,
         exclude_dirs=exclude_dirs,
@@ -3528,9 +3663,10 @@ class DumpImportEntry:
     source_header_path: str
     rel_path: str
     target_path: Path
-    text: str
+    text: str | None  # None only for non-UTF-8 COLD payloads preserved in raw_bytes
     exists: bool
     action: str
+    raw_bytes: bytes | None = None  # Readable/1 and COLD/1: byte-identical writes
 
 
 @dataclass(slots=True, frozen=True)
@@ -3613,6 +3749,10 @@ def _extract_dump_file_header(line: str) -> Optional[str]:
 
 
 def parse_dump_text(source: Path, text: str) -> DumpSnapshot:
+    if text.startswith(DUMP_READABLE_MAGIC.decode("ascii")):
+        decoded = decode_readable(text.encode("utf-8"))
+        return DumpSnapshot(source=source, files={path: data.decode("utf-8")
+                                                  for path, data in decoded.items()})
     files: dict[str, str] = {}
     current_path: str | None = None
     current_lines: list[str] = []
@@ -3708,15 +3848,39 @@ def build_dump_import_plan(
     target_root: Path,
     overwrite_existing: bool,
 ) -> DumpImportPlan:
-    dump_text = read_dump_text(dump_path)
-    snapshot = parse_dump_text(dump_path, dump_text)
-    source_root = extract_dump_root_from_text(dump_text)
+    readable_files = _read_readable_files(dump_path)
+    cold_files = _read_cold_files(dump_path) if readable_files is None else None
+    import_items: list[tuple[str, str | None, bytes | None]] = []
+    if cold_files is not None:
+        # decode_cold validates the complete archive before any target planning.
+        # Non-UTF-8 payloads remain importable through raw_bytes only.
+        source_root = ""
+        for path, data in cold_files.items():
+            try:
+                content: str | None = data.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                content = None
+            import_items.append((path, content, data))
+    elif readable_files is not None:
+        # Complete validation by decode_readable precedes all import planning.
+        source_root = ""
+        import_items = [
+            (path, data.decode("utf-8"), data)
+            for path, data in readable_files.items()
+        ]
+    else:
+        dump_text = read_dump_text(dump_path)
+        snapshot = parse_dump_text(dump_path, dump_text)
+        source_root = extract_dump_root_from_text(dump_text)
+        import_items = [
+            (path, content, None) for path, content in snapshot.files.items()
+        ]
 
     entries: list[DumpImportEntry] = []
     skipped: list[DumpImportSkippedEntry] = []
     seen_rel_paths: set[str] = set()
 
-    for header_path, content in snapshot.files.items():
+    for header_path, content, raw_bytes in import_items:
         rel_path, reason = _dump_header_path_to_relative(header_path, source_root)
         if not rel_path:
             skipped.append(DumpImportSkippedEntry(source_header_path=header_path, reason=reason or "invalid path"))
@@ -3750,6 +3914,7 @@ def build_dump_import_plan(
                 text=content,
                 exists=bool(exists),
                 action=action,
+                raw_bytes=raw_bytes,
             )
         )
 
@@ -3774,6 +3939,12 @@ def execute_dump_import_plan(
     backed_up = 0
     backup_root: Path | None = None
 
+    if any(
+        entry.action != "skip_existing" and entry.raw_bytes is None and entry.text is None
+        for entry in plan.entries
+    ):
+        raise ValueError("Import entry has neither text nor raw byte payload.")
+
     if backup_overwritten and any(entry.action == "overwrite" for entry in plan.entries):
         backup_root = plan.target_root / ".dumpit_import_backup" / datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -3796,7 +3967,10 @@ def execute_dump_import_plan(
             backed_up += 1
 
         ensure_parent_dir(entry.target_path)
-        entry.target_path.write_text(entry.text, encoding="utf-8")
+        if entry.raw_bytes is not None:
+            entry.target_path.write_bytes(entry.raw_bytes)
+        else:
+            entry.target_path.write_text(entry.text, encoding="utf-8")
         if exists:
             overwritten += 1
         else:
@@ -3823,9 +3997,24 @@ def compare_dump_snapshots(old: DumpSnapshot, new: DumpSnapshot) -> DumpDiffResu
     return DumpDiffResult(old=old, new=new, added=added, removed=removed, modified=modified, unchanged=unchanged)
 
 
+def _load_dump_snapshot(path: Path) -> DumpSnapshot:
+    cold_files = _read_cold_files(path)
+    if cold_files is None:
+        return parse_dump_text(path, read_dump_text(path))
+    files: dict[str, str] = {}
+    for name, data in cold_files.items():
+        try:
+            files[name] = data.decode("utf-8", errors="strict")
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"COLD Diff supports strict UTF-8 file payloads only: {name}"
+            ) from exc
+    return DumpSnapshot(source=path, files=files)
+
+
 def load_dump_diff(old_path: Path, new_path: Path) -> DumpDiffResult:
-    old = parse_dump_text(old_path, read_dump_text(old_path))
-    new = parse_dump_text(new_path, read_dump_text(new_path))
+    old = _load_dump_snapshot(old_path)
+    new = _load_dump_snapshot(new_path)
     return compare_dump_snapshots(old, new)
 
 
@@ -4365,12 +4554,19 @@ class DumpItApp(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
         self.title("DumpIt — Source Exporter")
-        self._dark_mode_enabled = is_os_dark_mode_enabled()
-        self._theme_colors = DARK_THEME_COLORS if self._dark_mode_enabled else LIGHT_THEME_COLORS
+        self._dark_mode_enabled = True
+        self._theme_colors = {
+            "bg": "#080C20", "panel": "#10172B", "panel_2": "#192B40",
+            "fg": "#E8EEFC", "muted": "#98A9C6", "border": "#405574",
+            "entry_bg": "#0B1226", "button_bg": "#142038",
+            "button_active": "#233A55", "tab_bg": "#10172B",
+            "accent": "#00DCE9", "select_bg": "#204561", "select_fg": "#FFFFFF",
+            "magenta": "#ED39D1",
+        }
         self._configure_tk_theme()
 
         # Base compact size
-        self.geometry("850x490")
+        self.geometry("980x520")
         self.minsize(800, 465)
 
         # State base
@@ -4383,6 +4579,7 @@ class DumpItApp(tk.Tk):
         self.header_full_path = tk.BooleanVar(value=False)
         self.export_format = tk.StringVar(value=DEFAULT_EXPORT_FORMAT)
         self.export_compression = tk.StringVar(value=DEFAULT_EXPORT_COMPRESSION)
+        self.cold_keep_extension = tk.BooleanVar(value=False)
         self.zip_level = tk.StringVar(value=DEFAULT_ZIP_LEVEL)
         self.output_file = tk.StringVar(value="")
 
@@ -4392,6 +4589,14 @@ class DumpItApp(tk.Tk):
         self._cp = configparser.ConfigParser()
         self.config_path = get_config_path()
         self._active_profile = "Default"
+        self._open_profiles: list[str] = []
+        self._geometry_ready = False
+        self._collapsed_workspace_sections: set[str] = set()
+        self._workspace_section_layout: dict[str, dict] = {}
+        self._workspace_section_widgets: dict[str, tuple[ttk.Label, ttk.LabelFrame]] = {}
+        self._auto_save_after_id: str | None = None
+        self._auto_save_trace_tokens: list[tuple[tk.Variable, str]] = []
+        self._tab_drag: dict[str, object] | None = None
 
         # Import settings (per profile)
         self.import_dump_file = tk.StringVar(value="")
@@ -4433,7 +4638,8 @@ class DumpItApp(tk.Tk):
 
         # Apply Patch state
         self.patch_file = tk.StringVar(value="")
-        self.patch_target_dir = tk.StringVar(value="")
+        # One authoritative directory for both operations.
+        self.patch_target_dir = self.project_dir
         self.patch_strip_level = tk.StringVar(value="1")
         self.patch_reverse = tk.BooleanVar(value=False)
         self.patch_backup = tk.BooleanVar(value=True)
@@ -4447,6 +4653,7 @@ class DumpItApp(tk.Tk):
         self._apply_patch_reverse_receipt_path: Path | None = None
         self._apply_patch_reverse_receipt: dict[str, object] | None = None
 
+        self._load_app_icon()
         self._build_ui()
         self._apply_non_ttk_widget_theme()
         self.patch_target_dir.trace_add("write", lambda *_args: self._on_apply_patch_selection_changed())
@@ -4461,10 +4668,10 @@ class DumpItApp(tk.Tk):
 
         self._loading_config = True
         self._load_config()
+        self._restore_workspace_section_state()
         self._loading_config = False
+        self._install_auto_save_traces()
         self._ensure_output_default()
-        if not self.patch_target_dir.get().strip():
-            self.patch_target_dir.set(normalize_ui_path(self.project_dir.get()))
         if not self.import_target_dir.get().strip():
             self.import_target_dir.set(normalize_ui_path(self.project_dir.get()))
 
@@ -4524,7 +4731,12 @@ class DumpItApp(tk.Tk):
         style.configure("TLabel", background=colors["bg"], foreground=colors["fg"])
         style.configure("TLabelframe", background=colors["bg"], foreground=colors["fg"], bordercolor=colors["border"], relief="solid")
         style.configure("TLabelframe.Label", background=colors["bg"], foreground=colors["fg"])
-        style.configure("TButton", background=colors["button_bg"], foreground=colors["fg"], bordercolor=colors["border"], focusthickness=1, focuscolor=colors["accent"])
+        style.configure("TButton", background=colors["button_bg"], foreground=colors["fg"],
+                        bordercolor=colors["border"], lightcolor=colors["border"],
+                        darkcolor=colors["border"], focusthickness=1, focuscolor=colors["accent"])
+        style.configure("TMenubutton", background=colors["button_bg"], foreground=colors["fg"],
+                        bordercolor=colors["border"], lightcolor=colors["border"],
+                        darkcolor=colors["border"], arrowcolor=colors["accent"], padding=(7, 3))
         style.map(
             "TButton",
             background=[("active", colors["button_active"]), ("pressed", colors["button_active"]), ("disabled", colors["panel"])],
@@ -4544,11 +4756,14 @@ class DumpItApp(tk.Tk):
             selectforeground=[("readonly", colors["fg"])],
             foreground=[("disabled", colors["muted"])],
         )
-        style.configure("TCheckbutton", background=colors["bg"], foreground=colors["fg"])
+        style.configure("TCheckbutton", background=colors["bg"], foreground=colors["fg"],
+                        indicatorcolor=colors["entry_bg"], indicatorforeground=colors["bg"],
+                        indicatorbackground=colors["border"])
         style.map(
             "TCheckbutton",
             background=[("active", colors["bg"]), ("disabled", colors["bg"])],
             foreground=[("disabled", colors["muted"])],
+            indicatorcolor=[("selected", colors["accent"]), ("!selected", colors["entry_bg"])],
         )
         style.configure("TRadiobutton", background=colors["bg"], foreground=colors["fg"])
         style.map(
@@ -4563,6 +4778,24 @@ class DumpItApp(tk.Tk):
             background=[("selected", colors["panel_2"]), ("active", colors["button_active"])],
             foreground=[("selected", colors["fg"]), ("active", colors["fg"])],
         )
+        for name, accent in (("Export", colors["accent"]), ("Patch", colors["magenta"])):
+            style.configure(f"{name}.TLabelframe", bordercolor=accent,
+                            background=colors["bg"], relief="solid", borderwidth=1)
+            style.configure(f"{name}.TLabelframe.Label", foreground=accent,
+                            background=colors["bg"], font=("Segoe UI", 11, "bold"))
+            style.configure(f"{name}.TButton", background=accent, foreground=colors["bg"],
+                            bordercolor=accent, lightcolor=accent, darkcolor=accent,
+                            padding=(18, 8), font=("Segoe UI", 10, "bold"))
+            style.map(f"{name}.TButton",
+                      background=[("pressed", "#A9F5F7" if name == "Export" else "#F5A3E8"),
+                                  ("active", "#A9F5F7" if name == "Export" else "#F5A3E8")],
+                      foreground=[("active", colors["bg"]), ("pressed", colors["bg"])])
+        style.configure("ActiveProfile.TButton", foreground=colors["accent"],
+                        background=colors["panel_2"], bordercolor=colors["accent"],
+                        padding=(10, 5))
+        style.configure("Profile.TButton", foreground=colors["muted"], padding=(10, 5))
+        style.configure("ProfileClose.TButton", padding=(4, 5))
+        style.configure("Status.TLabel", foreground=colors["accent"])
         for style_name in ("Vertical.TScrollbar", "Horizontal.TScrollbar", "TScrollbar"):
             style.configure(style_name, background=colors["button_bg"], troughcolor=colors["panel"], bordercolor=colors["border"], arrowcolor=colors["fg"])
             style.map(style_name, background=[("active", colors["button_active"])])
@@ -4599,156 +4832,508 @@ class DumpItApp(tk.Tk):
                 pass
 
     def _apply_dynamic_min_size(self) -> None:
+        # Height is derived from the sections currently visible. Users may resize
+        # horizontally, but do not carry a fixed minimum height from expanded mode.
         self.update_idletasks()
-    
-        pad_w = 12
-        pad_h = 16
-    
-        req_w = self.winfo_reqwidth() + pad_w
-        req_h = self.winfo_reqheight() + pad_h
-    
-        min_w = max(800, req_w)
-        min_h = max(465, req_h)
-    
-        self.minsize(min_w, min_h)
-    
-        cur_w = self.winfo_width()
-        cur_h = self.winfo_height()
-        self.geometry(f"{max(cur_w, min_w)}x{max(cur_h, min_h)}")
+        saved = self._cp.get(SECTION_APP, APP_WINDOW_SIZE_KEY, fallback="")
+        match = re.fullmatch(r"(\d+)x(\d+)", saved.strip())
+        width = int(match.group(1)) if match else self.winfo_width()
+        self.resizable(True, False)
+        self._fit_workspace_height(width)
+        self._geometry_ready = True
+
+    def _fit_workspace_height(self, width: int | None = None) -> None:
+        self.update_idletasks()
+        req_w = max(800, self.winfo_reqwidth() + 12)
+        req_h = max(180, self.winfo_reqheight() + 16)
+        current_width = self.winfo_width() if width is None else width
+        # Changing only WxH preserves the window's current screen position.
+        self.minsize(req_w, req_h)
+        self.geometry(f"{max(current_width, req_w)}x{req_h}")
+
+    def _load_app_icon(self) -> None:
+        self._app_icon = None
+        self._header_icon = None
+        # PyInstaller extracts --add-data assets beside __file__ in the bundle.
+        candidates = [Path(__file__).resolve().parent / "dumpit.png"]
+        if getattr(sys, "frozen", False):
+            candidates.append(Path(sys.executable).resolve().parent / "dumpit.png")
+        for path in candidates:
+            if not path.is_file():
+                continue
+            try:
+                self._app_icon = tk.PhotoImage(file=str(path))
+                self.iconphoto(True, self._app_icon)
+                step = max(1, (max(self._app_icon.width(), self._app_icon.height()) + 39) // 40)
+                self._header_icon = self._app_icon.subsample(step, step)
+                break
+            except tk.TclError:
+                continue
 
     # ---------- UI ----------
     def _build_ui(self) -> None:
-        pad = {"padx": 4, "pady": 2}
-        root = ttk.Frame(self)
-        root.pack(fill="both", expand=True, padx=4, pady=3)
-
-        # Global profile bar: the profile is application scope, not Export scope.
+        root = ttk.Frame(self, padding=(12, 8))
+        root.pack(fill="both", expand=True)
         self._build_profile_bar(root)
 
-        # Tabs
-        self.nb = ttk.Notebook(root)
-        self.nb.pack(fill="both", expand=True, padx=0, pady=(1, 1))
+        workspace = ttk.Frame(root)
+        workspace.pack(fill="both", expand=True, pady=(6, 0))
 
-        self.tab_export = ttk.Frame(self.nb)
-        self.tab_import = ttk.Frame(self.nb)
-        self.tab_watch = ttk.Frame(self.nb)
-        self.tab_batch = ttk.Frame(self.nb)
-        self.tab_diff = ttk.Frame(self.nb)
-        self.tab_apply_patch = ttk.Frame(self.nb)
+        project = ttk.LabelFrame(workspace, text="PROJECT FOLDER", padding=(8, 5))
+        project.pack(fill="x", pady=(0, 7))
+        ttk.Entry(project, textvariable=self.project_dir).pack(side="left", fill="x", expand=True)
+        ttk.Button(project, text="Browse…", command=self._browse_project).pack(side="left", padx=(6, 0))
 
-        self.nb.add(self.tab_export, text="Export")
-        self.nb.add(self.tab_import, text="Import")
-        self.nb.add(self.tab_watch, text="Watch")
-        self.nb.add(self.tab_batch, text="Batch")
-        self.nb.add(self.tab_diff, text="Diff")
-        self.nb.add(self.tab_apply_patch, text="Apply Patch")
+        self.tab_export = ttk.Frame(workspace)
+        self.tab_export.pack(fill="x", pady=(0, 7))
+        self._build_export_tab(self.tab_export, {})
 
-        # ---------- EXPORT TAB ----------
-        self._build_export_tab(self.tab_export, pad)
+        self.tab_apply_patch = ttk.Frame(workspace)
+        self.tab_apply_patch.pack(fill="x", pady=(0, 7))
+        self._build_apply_patch_tab(self.tab_apply_patch, {})
 
-        # ---------- IMPORT TAB ----------
+        # Retain legacy controllers and their widgets, but do not mount them in
+        # the visible layout. Existing profile/config fields remain compatible.
+        legacy = ttk.Frame(root)
+        self.tab_import = ttk.Frame(legacy)
+        self.tab_watch = ttk.Frame(legacy)
+        self.tab_batch = ttk.Frame(legacy)
+        self.tab_diff = ttk.Frame(legacy)
+        pad = {"padx": 4, "pady": 2}
         self._build_import_tab(self.tab_import, pad)
-
-        # ---------- WATCH TAB ----------
         self._build_watch_tab(self.tab_watch, pad)
-
-        # ---------- BATCH TAB ----------
         self._build_batch_tab(self.tab_batch, pad)
-
-        # ---------- DIFF TAB ----------
         self._build_diff_tab(self.tab_diff, pad)
 
-        # ---------- APPLY PATCH TAB ----------
-        self._build_apply_patch_tab(self.tab_apply_patch, pad)
-
-        # ---------- SHARED LOG ----------
-        self.log = tk.Text(root, height=3, wrap="word")
-        self.log.pack(fill="x", expand=False, padx=0, pady=(2, 1))
-        self.log.configure(state="disabled")
-
-        # Footer
-        footer = ttk.Frame(root)
-        footer.pack(fill="x", padx=0, pady=(0, 1))
-        self.lbl_cfg = ttk.Label(footer, text=f"Config: {self.config_path}")
-        self.lbl_cfg.pack(side="left")
-
+        # Retain complete diagnostics without reserving any visible screen space.
+        self.log = tk.Text(root, height=3, wrap="word", state="disabled")
+        # Status objects remain available to internal controllers, but are not
+        # mounted: the bottom status strip is intentionally removed.
+        self.lbl_status = ttk.Label(root, text="READY", style="Status.TLabel")
+        self.lbl_cfg = ttk.Label(root, text="")
         self._set_watch_status("Stopped")
 
     def _build_profile_bar(self, parent: ttk.Frame) -> None:
         bar = ttk.Frame(parent)
-        bar.pack(fill="x", padx=0, pady=(0, 2))
+        bar.pack(fill="x", pady=(0, 7))
+        ttk.Label(bar, text="DUMP", font=("Segoe UI", 21, "bold")).pack(side="left")
+        ttk.Label(bar, text="IT", foreground=self._theme_colors["magenta"],
+                  font=("Segoe UI", 21, "bold")).pack(side="left")
+        ttk.Label(bar, text="Source Exporter", foreground=self._theme_colors["accent"],
+                  font=("Segoe UI", 11)).pack(side="left", padx=12)
+        ttk.Button(bar, text="Save", command=self._save_config).pack(side="right")
+        ttk.Button(bar, text="Log", command=self._show_diagnostics).pack(side="right", padx=(0, 6))
+        tabs = ttk.Frame(parent)
+        tabs.pack(fill="x")
+        self._tabs_canvas = tk.Canvas(tabs, height=34, highlightthickness=0,
+                                      background=self._theme_colors["bg"])
+        self._tabs_canvas.pack(side="top", fill="x", expand=True)
+        self._tabs_scroll = ttk.Scrollbar(tabs, orient="horizontal", command=self._tabs_canvas.xview)
+        self._tabs_canvas.configure(xscrollcommand=self._tabs_scroll.set)
+        self._tabs_frame = ttk.Frame(self._tabs_canvas)
+        self._tabs_window = self._tabs_canvas.create_window((0, 0), window=self._tabs_frame, anchor="nw")
+        self._tabs_frame.bind("<Configure>", self._layout_profile_tabs)
+        self._tabs_canvas.bind("<Configure>", self._layout_profile_tabs)
 
-        ttk.Label(bar, text="Profile:").pack(side="left", padx=(0, 3))
-        self.cb_profiles = ttk.Combobox(bar, textvariable=self.profile_name, state="readonly", width=20)
-        self.cb_profiles.pack(side="left", padx=(0, 3))
-        self.cb_profiles.bind("<<ComboboxSelected>>", self._on_profile_selected)
+    def _layout_profile_tabs(self, _event=None) -> None:
+        canvas = self._tabs_canvas
+        frame = self._tabs_frame
+        width = frame.winfo_reqwidth()
+        height = max(34, frame.winfo_reqheight())
+        canvas.configure(height=height, scrollregion=(0, 0, width, height))
+        if width > canvas.winfo_width():
+            if not self._tabs_scroll.winfo_manager():
+                self._tabs_scroll.pack(side="bottom", fill="x")
+        elif self._tabs_scroll.winfo_manager():
+            self._tabs_scroll.pack_forget()
 
-        ttk.Button(bar, text="New…", command=self._profile_new).pack(side="left", padx=2)
-        ttk.Button(bar, text="Rename…", command=self._profile_rename).pack(side="left", padx=2)
-        ttk.Button(bar, text="Delete", command=self._profile_delete).pack(side="left", padx=2)
+    def _render_profile_tabs(self) -> None:
+        for widget in self._tabs_frame.winfo_children():
+            widget.destroy()
+        active_widget = None
+        for name in self._open_profiles:
+            group = ttk.Frame(self._tabs_frame)
+            group.pack(side="left", padx=(0, 3))
+            active = name == self._active_profile
+            tab_button = ttk.Button(group, text=name, style="ActiveProfile.TButton" if active else "Profile.TButton",
+                                    command=lambda n=name: self._activate_profile_tab(n))
+            tab_button.pack(side="left")
+            actions = ttk.Menubutton(group, text="▾", style="ProfileClose.TButton", width=2)
+            actions.pack(side="left")
+            menu_for_profile = tk.Menu(actions, tearoff=False)
+            menu_for_profile.add_command(label="Rename profile…", command=lambda n=name: self._run_profile_action(n, "rename"))
+            menu_for_profile.add_command(label="Close tab", command=lambda n=name: self._close_profile_tab(n))
+            menu_for_profile.add_separator()
+            menu_for_profile.add_command(label="Delete profile…", command=lambda n=name: self._run_profile_action(n, "delete"))
+            try:
+                menu_for_profile.entryconfigure("Delete profile…", foreground=self._theme_colors["magenta"],
+                                                activeforeground=self._theme_colors["fg"],
+                                                activebackground=self._theme_colors["magenta"])
+            except tk.TclError:
+                pass
+            actions.configure(menu=menu_for_profile)
+            self._bind_profile_tab_drag(group, tab_button, name)
+            if active:
+                active_widget = group
 
-        ttk.Button(bar, text="Reset", command=self._reset_defaults).pack(side="right", padx=(3, 0))
-        ttk.Button(bar, text="Save", command=self._save_config).pack(side="right", padx=4)
+        self._add_profile_button = ttk.Menubutton(self._tabs_frame, text="+", width=3)
+        self._add_profile_button.pack(side="left", padx=(3, 0))
+        menu = tk.Menu(self._add_profile_button, tearoff=False)
+        closed = [name for name in self._get_profile_names() if name not in self._open_profiles]
+        for name in closed:
+            menu.add_command(label=name, command=lambda n=name: self._activate_profile_tab(n))
+        if closed:
+            menu.add_separator()
+        menu.add_command(label="New profile…", command=self._profile_new)
+        self._add_profile_button.configure(menu=menu)
+        self._add_profile_menu = menu
+        self.lbl_cfg.configure(text=f"Profile: {self._active_profile}")
+        self._tabs_frame.update_idletasks()
+        self._layout_profile_tabs()
+        if active_widget is not None:
+            total = max(1, self._tabs_frame.winfo_reqwidth())
+            left = active_widget.winfo_x()
+            right = left + active_widget.winfo_width()
+            visible_left = self._tabs_canvas.canvasx(0)
+            visible_right = visible_left + self._tabs_canvas.winfo_width()
+            if left < visible_left:
+                self._tabs_canvas.xview_moveto(left / total)
+            elif right > visible_right:
+                self._tabs_canvas.xview_moveto(max(0, right - self._tabs_canvas.winfo_width()) / total)
+
+    def _run_profile_action(self, name: str, action: str) -> None:
+        # A tab menu always targets its own profile, not whichever tab was active.
+        if name != self._active_profile and not self._activate_profile_tab(name):
+            return
+        operations = {
+            "rename": self._profile_rename,
+            "delete": self._profile_delete,
+        }
+        operations[action]()
+
+    def _bind_profile_tab_drag(self, group: ttk.Frame, tab_button: ttk.Button, name: str) -> None:
+        tab_button.bind("<ButtonPress-1>", lambda e, n=name: self._on_profile_tab_press(e, n), add="+")
+        tab_button.bind("<ButtonRelease-1>", self._on_profile_tab_release, add="+")
+
+    def _on_profile_tab_press(self, event: tk.Event, name: str) -> None:
+        self._tab_drag = {
+            "name": name,
+            "start_x_root": event.x_root,
+        }
+
+    def _on_profile_tab_release(self, event: tk.Event) -> None:
+        state = self._tab_drag
+        self._tab_drag = None
+        if not state:
+            return
+        name = str(state.get("name") or "")
+        start_x_root = int(state.get("start_x_root") or 0)
+        if not name or abs(event.x_root - start_x_root) < 12:
+            return
+        target = self._tab_drop_index_from_screen(event.x_root)
+        if target is None:
+            return
+        try:
+            current = self._open_profiles.index(name)
+        except ValueError:
+            return
+        if target > current:
+            target -= 1
+        target = max(0, min(target, len(self._open_profiles) - 1))
+        if target == current:
+            return
+        self._open_profiles.pop(current)
+        self._open_profiles.insert(target, name)
+        self._render_profile_tabs()
+        self._save_config(silent=True)
+        self._log(f"Reordered tabs: {', '.join(self._open_profiles)}")
+
+    def _tab_drop_index_from_screen(self, x_root: int) -> int | None:
+        if not hasattr(self, "_tabs_canvas"):
+            return None
+        canvas_left = self._tabs_canvas.winfo_rootx()
+        x = self._tabs_canvas.canvasx(x_root - canvas_left)
+        tab_groups = [w for w in self._tabs_frame.winfo_children() if w is not getattr(self, "_add_profile_button", None)]
+        if not tab_groups:
+            return 0
+        for idx, widget in enumerate(tab_groups):
+            midpoint = widget.winfo_x() + (widget.winfo_width() / 2)
+            if x < midpoint:
+                return idx
+        return len(tab_groups)
+
+    def _install_auto_save_traces(self) -> None:
+        variables = [
+            self.project_dir,
+            self.include_patterns,
+            self.exclude_dirs,
+            self.add_timestamp,
+            self.timestamp_keep_old,
+            self.skip_binary,
+            self.header_full_path,
+            self.export_format,
+            self.export_compression,
+            self.cold_keep_extension,
+            self.zip_level,
+            self.output_file,
+            self.import_dump_file,
+            self.import_target_dir,
+            self.import_overwrite,
+            self.import_backup,
+            self.watch_poll_ms,
+            self.watch_quiet_ms,
+            self.watch_export_on_start,
+            self.diff_old_file,
+            self.diff_new_file,
+            self.diff_output_file,
+            self.diff_output_format,
+            self.patch_file,
+            self.patch_strip_level,
+            self.patch_reverse,
+            self.patch_backup,
+            self.patch_auto_detect,
+            self.patch_engine,
+        ]
+        for variable, token in self._auto_save_trace_tokens:
+            try:
+                variable.trace_remove("write", token)
+            except Exception:
+                pass
+        self._auto_save_trace_tokens.clear()
+        for variable in variables:
+            token = variable.trace_add("write", lambda *_args: self._request_auto_save())
+            self._auto_save_trace_tokens.append((variable, token))
+
+    def _request_auto_save(self) -> None:
+        if self._loading_ui or getattr(self, "_loading_config", False):
+            return
+        if self._auto_save_after_id is not None:
+            try:
+                self.after_cancel(self._auto_save_after_id)
+            except Exception:
+                pass
+        self._auto_save_after_id = self.after(350, self._flush_auto_save)
+
+    def _flush_auto_save(self) -> None:
+        self._auto_save_after_id = None
+        if self._loading_ui or getattr(self, "_loading_config", False):
+            return
+        self._save_config(silent=True)
+
+    def _restore_profile_tabs(self, active: str) -> None:
+        names = {name.casefold(): name for name in self._get_profile_names()}
+        raw = self._cp[SECTION_APP].get(APP_OPEN_PROFILES_KEY, "")
+        try:
+            stored = json.loads(raw)
+        except (ValueError, TypeError):
+            stored = []
+        self._open_profiles = []
+        for name in stored if isinstance(stored, list) else []:
+            canonical = names.get(name.casefold()) if isinstance(name, str) else None
+            if canonical is not None and canonical not in self._open_profiles:
+                self._open_profiles.append(canonical)
+        if active not in self._open_profiles:
+            self._open_profiles.append(active)
+        self._render_profile_tabs()
+
+    def _activate_profile_tab(self, name: str) -> bool:
+        if self._loading_ui or name not in self._get_profile_names():
+            return False
+        old = self._active_profile
+        if name == old:
+            return True
+        # Store the outgoing fields under the outgoing profile, before touching
+        # profile_name or any shared UI variables.
+        try:
+            self._write_ui_to_profile(old)
+        except Exception as exc:
+            messagebox.showerror("Profile", str(exc))
+            return False
+        self.profile_name.set(name)
+        self._active_profile = name
+        try:
+            self._apply_profile_to_ui(name)
+        except Exception as exc:
+            self.profile_name.set(old)
+            self._active_profile = old
+            self._apply_profile_to_ui(old)
+            messagebox.showerror("Profile", str(exc))
+            return False
+        if name not in self._open_profiles:
+            self._open_profiles.append(name)
+        self._render_profile_tabs()
+        if self._save_config(silent=True):
+            self._set_workspace_status("READY")
+        self._log(f"Switched profile: {name}")
+        return True
+
+    def _close_profile_tab(self, name: str) -> None:
+        if name not in self._open_profiles:
+            return
+        if len(self._open_profiles) == 1:
+            messagebox.showinfo("Profiles", "Keep at least one profile tab open.")
+            return
+        if name == self._active_profile:
+            index = self._open_profiles.index(name)
+            neighbor = self._open_profiles[index - 1] if index else self._open_profiles[1]
+            if not self._activate_profile_tab(neighbor):
+                return
+        self._open_profiles.remove(name)
+        self._render_profile_tabs()
+        self._save_config(silent=True)
+
+    def _set_workspace_status(self, text: str, error: bool = False) -> None:
+        label = vars(self).get("lbl_status")
+        if label is not None:
+            label.configure(text=text, foreground=self._theme_colors["magenta" if error else "accent"])
+
+    def _show_diagnostics(self) -> None:
+        window = tk.Toplevel(self)
+        window.title("DumpIt — Diagnostics")
+        window.transient(self)
+        window.geometry("760x420")
+        window.configure(bg=self._theme_colors["bg"])
+        panel = ttk.Frame(window, padding=8)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text=self.lbl_apply_patch_target.cget("text"),
+                  justify="left", wraplength=700).pack(fill="x", pady=(0, 6))
+        body = ttk.Frame(panel)
+        body.pack(fill="both", expand=True)
+        text = tk.Text(body, wrap="word", background=self._theme_colors["entry_bg"],
+                       foreground=self._theme_colors["fg"])
+        scrollbar = ttk.Scrollbar(body, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        text.pack(side="left", fill="both", expand=True)
+        text.insert("1.0", self.log.get("1.0", "end-1c"))
+        text.configure(state="disabled")
+        text.see("end")
+        actions = ttk.Frame(panel)
+        actions.pack(fill="x", pady=(6, 0), side="bottom", before=body)
+        ttk.Button(actions, text="Copy full log", command=self._copy_full_log_to_clipboard).pack(side="left")
+        ttk.Button(actions, text="Copy current patch log",
+                   command=self._copy_current_apply_patch_log_to_clipboard).pack(side="left", padx=5)
+        ttk.Button(actions, text="Close", command=window.destroy).pack(side="right")
+        # A diagnostic snapshot and its copy commands must refer to the same selection.
+        window.wait_visibility()
+        window.grab_set()
 
     def _build_export_tab(self, parent: ttk.Frame, pad: dict) -> None:
-        export_root = parent
-
-        source = ttk.LabelFrame(export_root, text="Export settings for current profile")
+        title = ttk.Label(parent, text="▾ EXPORT", style="Export.TLabelframe.Label", cursor="hand2")
+        title.pack(fill="x")
+        source = ttk.LabelFrame(parent, text="", style="Export.TLabelframe", padding=(8, 5))
         source.pack(fill="x", **pad)
+        title.bind("<Button-1>", lambda _event: self._toggle_workspace_section("export", title, source))
+        self._workspace_section_widgets["export"] = (title, source)
         source.columnconfigure(1, weight=1)
+        row_pad = {"padx": 3, "pady": 3}
+        ttk.Label(source, text="Include patterns").grid(row=0, column=0, sticky="w", **row_pad)
+        ttk.Entry(source, textvariable=self.include_patterns).grid(row=0, column=1, columnspan=2, sticky="ew", **row_pad)
+        ttk.Label(source, text="Exclude folders").grid(row=1, column=0, sticky="w", **row_pad)
+        ttk.Entry(source, textvariable=self.exclude_dirs).grid(row=1, column=1, columnspan=2, sticky="ew", **row_pad)
+        ttk.Label(source, text="Output file").grid(row=2, column=0, sticky="w", **row_pad)
+        ttk.Entry(source, textvariable=self.output_file).grid(row=2, column=1, sticky="ew", **row_pad)
+        ttk.Button(source, text="Choose…", command=self._choose_output).grid(row=2, column=2, sticky="e", **row_pad)
+        ttk.Separator(source).grid(row=3, column=0, columnspan=3, sticky="ew", pady=(4, 5))
 
-        row_pad = {"padx": 4, "pady": 2}
-        ttk.Label(source, text="Project folder").grid(row=0, column=0, sticky="w", **row_pad)
-        ttk.Entry(source, textvariable=self.project_dir).grid(row=0, column=1, sticky="ew", **row_pad)
-        ttk.Button(source, text="Browse…", command=self._browse_project).grid(row=0, column=2, sticky="e", **row_pad)
+        bottom = ttk.Frame(source)
+        bottom.grid(row=4, column=0, columnspan=3, sticky="ew", pady=2)
+        selectors = ttk.Frame(bottom)
+        selectors.pack(side="left")
+        for column, (label, variable, values, width) in enumerate((
+            ("Format", self.export_format, EXPORT_FORMAT_VALUES, 9),
+            ("Compression", self.export_compression, EXPORT_COMPRESSION_VALUES, 8),
+            ("ZIP level", self.zip_level, tuple(str(i) for i in range(10)), 3),
+        )):
+            ttk.Label(selectors, text=label).grid(row=0, column=column, sticky="w", padx=3)
+            selector = ttk.Combobox(selectors, textvariable=variable, values=values, state="readonly",
+                                    width=width)
+            selector.grid(row=1, column=column, sticky="w", padx=3, pady=(2, 0))
+            if label == "ZIP level":
+                self._zip_level_selector = selector
+        # ZIP level belongs to ZIP only. The stored value remains unchanged when
+        # switching to plain, Readable/1 or COLD/1 exports.
+        self.export_compression.trace_add("write", lambda *_args: self._sync_export_compression_ui())
+        self._sync_export_compression_ui()
 
-        ttk.Label(source, text="Include patterns").grid(row=1, column=0, sticky="w", **row_pad)
-        ttk.Entry(source, textvariable=self.include_patterns).grid(row=1, column=1, columnspan=2, sticky="ew", **row_pad)
+        options = ttk.Frame(bottom)
+        options.pack(side="left", padx=(12, 4))
+        ttk.Checkbutton(options, text="Timestamp", variable=self.add_timestamp,
+                        command=self._suggest_output_if_default).grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(options, text="Skip binary", variable=self.skip_binary).grid(row=1, column=0, sticky="w")
+        keep = ttk.Frame(options)
+        keep.grid(row=0, column=1, sticky="w", padx=3)
+        ttk.Label(keep, text="Keep old:").pack(side="left")
+        ttk.Entry(keep, textvariable=self.timestamp_keep_old, width=5).pack(side="left", padx=3)
+        ttk.Checkbutton(options, text="Full path header", variable=self.header_full_path).grid(row=1, column=1, sticky="w")
 
-        ttk.Label(source, text="Exclude folders").grid(row=2, column=0, sticky="w", **row_pad)
-        ttk.Entry(source, textvariable=self.exclude_dirs).grid(row=2, column=1, columnspan=2, sticky="ew", **row_pad)
+        ttk.Button(bottom, text="EXPORT", style="Export.TButton",
+                   command=self._export).pack(side="right", padx=(6, 2))
 
-        ttk.Label(source, text="Output file").grid(row=3, column=0, sticky="w", **row_pad)
-        ttk.Entry(source, textvariable=self.output_file).grid(row=3, column=1, sticky="ew", **row_pad)
-        ttk.Button(source, text="Choose…", command=self._choose_output).grid(row=3, column=2, sticky="e", **row_pad)
+        self._cold_controls = ttk.Frame(bottom)
+        ttk.Checkbutton(self._cold_controls, text="Keep original extension",
+                        variable=self.cold_keep_extension).pack(side="left", padx=(3, 12))
+        ttk.Button(self._cold_controls, text="Export decoder…",
+                   command=self._export_cold_decoder).pack(side="left")
+        self._sync_export_compression_ui()
 
-        options = ttk.LabelFrame(export_root, text="Options")
-        options.pack(fill="x", **pad)
-        options.columnconfigure(4, weight=1)
+    def _sync_export_compression_ui(self) -> None:
+        selector = getattr(self, "_zip_level_selector", None)
+        if selector is not None:
+            selector.configure(state="readonly" if self.export_compression.get() == EXPORT_COMPRESSION_ZIP
+                               else "disabled")
+        controls = getattr(self, "_cold_controls", None)
+        if controls is not None:
+            if self.export_compression.get() == EXPORT_COMPRESSION_COLD:
+                controls.pack(side="left", padx=(10, 4))
+            else:
+                controls.pack_forget()
 
-        ttk.Checkbutton(
-            options,
-            text="Timestamp output",
-            variable=self.add_timestamp,
-            command=self._suggest_output_if_default,
-        ).grid(row=0, column=0, sticky="w", padx=3, pady=1)
-        ttk.Label(options, text="Keep old:").grid(row=0, column=1, sticky="e", padx=(8, 3), pady=1)
-        ttk.Entry(options, textvariable=self.timestamp_keep_old, width=7).grid(row=0, column=2, sticky="w", padx=(0, 6), pady=1)
-        ttk.Checkbutton(options, text="Skip binary", variable=self.skip_binary).grid(row=0, column=3, sticky="w", padx=3, pady=1)
-        ttk.Checkbutton(options, text="Full path header", variable=self.header_full_path).grid(row=0, column=4, sticky="w", padx=3, pady=1)
-        ttk.Label(options, text="Export format").grid(row=1, column=0, sticky="w", padx=3, pady=1)
-        ttk.Combobox(
-            options,
-            textvariable=self.export_format,
-            values=EXPORT_FORMAT_VALUES,
-            state="readonly",
-            width=12,
-        ).grid(row=1, column=1, columnspan=2, sticky="w", padx=(0, 6), pady=1)
-        ttk.Label(options, text="Compression").grid(row=1, column=3, sticky="e", padx=3, pady=1)
-        ttk.Combobox(
-            options, textvariable=self.export_compression,
-            values=EXPORT_COMPRESSION_VALUES, state="readonly", width=7,
-        ).grid(row=1, column=4, sticky="w", padx=3, pady=1)
-        ttk.Label(options, text="ZIP level").grid(row=1, column=5, sticky="e", padx=3, pady=1)
-        ttk.Combobox(
-            options, textvariable=self.zip_level,
-            values=tuple(str(i) for i in range(10)), state="readonly", width=3,
-        ).grid(row=1, column=6, sticky="w", padx=3, pady=1)
+    def _export_cold_decoder(self) -> None:
+        target = filedialog.asksaveasfilename(
+            title="Export COLD decoder",
+            defaultextension=".txt",
+            initialfile="DumpIt_COLD_decoder.txt",
+            filetypes=[("Text decoder", "*.txt")],
+        )
+        if not target:
+            return
+        try:
+            export_cold_decoder_bundle(Path(target))
+        except Exception as exc:
+            messagebox.showerror("Export decoder", str(exc))
+            return
+        self._log(f"COLD decoder exported -> {target}")
 
-        actions = ttk.Frame(export_root)
-        actions.pack(fill="x", padx=4, pady=(4, 0))
-        ttk.Button(actions, text="Preview", command=self._preview).pack(side="left", padx=(0, 3))
-        ttk.Button(actions, text="Export", command=self._export).pack(side="left", padx=4)
+    def _toggle_workspace_section(self, section: str, title: ttk.Label, frame: ttk.LabelFrame) -> None:
+        self._set_workspace_section_collapsed(section, section not in self._collapsed_workspace_sections)
+        self._fit_workspace_height()
+        self._save_config(silent=True)
+
+    def _set_workspace_section_collapsed(self, section: str, collapsed: bool) -> None:
+        title, frame = self._workspace_section_widgets[section]
+        if collapsed:
+            if section not in self._collapsed_workspace_sections:
+                self._workspace_section_layout[section] = frame.pack_info()
+                frame.pack_forget()
+                self._collapsed_workspace_sections.add(section)
+        elif section in self._collapsed_workspace_sections:
+            frame.pack(**self._workspace_section_layout.pop(section))
+            self._collapsed_workspace_sections.remove(section)
+        title.configure(text=("▸ " if collapsed else "▾ ") +
+                        ("EXPORT" if section == "export" else "APPLY PATCH"))
+
+    def _restore_workspace_section_state(self) -> None:
+        raw = self._cp.get(SECTION_APP, APP_COLLAPSED_SECTIONS_KEY, fallback="[]")
+        try:
+            saved = json.loads(raw)
+        except (ValueError, TypeError):
+            saved = []
+        if not isinstance(saved, list):
+            return
+        for section in ("export", "patch"):
+            if section in saved:
+                self._set_workspace_section_collapsed(section, True)
 
     def _log(self, msg: str) -> None:
         self.log.configure(state="normal")
@@ -4799,6 +5384,8 @@ class DumpItApp(tk.Tk):
         self._refresh_apply_patch_target()
         self._reset_apply_patch_operation_log()
         self._set_apply_patch_status("No patch checked.")
+        if not vars(self).get("_loading_ui", False):
+            self._set_workspace_status("READY")
 
     def _begin_apply_patch_operation_log(self, operation: str) -> None:
         self._reset_apply_patch_operation_log()
@@ -4897,6 +5484,7 @@ class DumpItApp(tk.Tk):
                     vars(self).get("export_compression").get() if vars(self).get("export_compression") is not None else DEFAULT_EXPORT_COMPRESSION,
                     strict=True,
                 ),
+                cold_keep_extension=self.cold_keep_extension.get(),
             )
             exclude_files = build_output_exclude_files(out_path, self.add_timestamp.get())
             files = collect_files(root, exclude, patterns, self.skip_binary.get(), exclude_files=exclude_files)
@@ -4906,8 +5494,13 @@ class DumpItApp(tk.Tk):
 
     def _export(self) -> None:
         try:
+            self._set_workspace_status("EXPORTING")
             self._run_export(show_message=True)
+            if self.lbl_status.cget("text") != "CONFIG SAVE FAILED":
+                self._set_workspace_status("EXPORT COMPLETE")
         except Exception as e:
+            self._log(f"Export failed: {e}")
+            self._set_workspace_status("EXPORT FAILED", error=True)
             messagebox.showerror("Error", str(e))
 
     # ---------- Profiles / Config ----------
@@ -4979,31 +5572,15 @@ class DumpItApp(tk.Tk):
         return names
 
     def _refresh_profile_combo(self, desired: Optional[str] = None) -> str:
-        """Refresh combobox values and ensure a valid selected profile.
-
-        Returns the selected (valid) profile name.
-        """
-        names = self._get_profile_names()
-        if not names:
-            names = ["Default"]
-        self.cb_profiles["values"] = names
-
-        cur = (desired if desired is not None else self.profile_name.get()).strip()
-        if cur not in names:
-            cur = names[0]
-
-        # ensure displayed selection is consistent across platforms
-        self.profile_name.set(cur)
-        try:
-            self.cb_profiles.current(names.index(cur))
-        except Exception:
-            # fallback
-            self.cb_profiles.set(cur)
-        # keep batch checklist in sync
+        # Compatibility name for the old profile selector. No combobox is mounted.
+        names = self._get_profile_names() or ["Default"]
+        lookup = {name.casefold(): name for name in names}
+        candidate = (desired if desired is not None else self.profile_name.get()).strip()
+        selected = lookup.get(candidate.casefold(), names[0])
+        self.profile_name.set(selected)
         if hasattr(self, "batch_list_frame"):
             self._refresh_batch_profile_list(prefer_config=getattr(self, "_loading_config", False))
-
-        return cur
+        return selected
 
     def _ensure_minimum_config(self) -> None:
         # app section may come from legacy casing; normalize_config() should fix, but be safe
@@ -5030,6 +5607,7 @@ class DumpItApp(tk.Tk):
                 "header_full_path": "False",
                 "export_format": DEFAULT_EXPORT_FORMAT,
                 "export_compression": DEFAULT_EXPORT_COMPRESSION,
+                "cold_keep_extension": "False",
                 "zip_level": DEFAULT_ZIP_LEVEL,
                 "import_dump_file": "",
                 "import_target_dir": "",
@@ -5100,6 +5678,7 @@ class DumpItApp(tk.Tk):
                 "header_full_path": "False",
                 "export_format": DEFAULT_EXPORT_FORMAT,
                 "export_compression": DEFAULT_EXPORT_COMPRESSION,
+                "cold_keep_extension": "False",
                 "zip_level": DEFAULT_ZIP_LEVEL,
                 "import_dump_file": "",
                 "import_target_dir": "",
@@ -5133,6 +5712,7 @@ class DumpItApp(tk.Tk):
             level_var = vars(self).get("zip_level")
             if compression_var is not None:
                 compression_var.set(normalize_export_compression(s.get("export_compression", DEFAULT_EXPORT_COMPRESSION)))
+            self.cold_keep_extension.set(s.getboolean("cold_keep_extension", fallback=False))
             if level_var is not None:
                 level_var.set(str(normalize_zip_level(s.get("zip_level", s.get("xz_level", DEFAULT_ZIP_LEVEL)))))
 
@@ -5147,8 +5727,8 @@ class DumpItApp(tk.Tk):
             self.watch_export_on_start.set(s.getboolean("watch_export_on_start", fallback=True))
 
             self.patch_file.set(normalize_ui_path(s.get("patch_file", "")))
-            patch_target = normalize_ui_path(s.get("patch_target_dir", ""))
-            self.patch_target_dir.set(patch_target or normalize_ui_path(self.project_dir.get()))
+            # Ignore a legacy independent patch_target_dir: project_dir is authoritative.
+            self.patch_target_dir.set(normalize_ui_path(self.project_dir.get()))
             self.patch_strip_level.set(s.get("patch_strip_level", "1"))
             self.patch_reverse.set(s.getboolean("patch_reverse", fallback=False))
             self.patch_backup.set(s.getboolean("patch_backup", fallback=True))
@@ -5186,8 +5766,10 @@ class DumpItApp(tk.Tk):
         self._cp[sec_real]["export_compression"] = normalize_export_compression(
             compression_var.get() if compression_var is not None else DEFAULT_EXPORT_COMPRESSION
         )
+        self._cp[sec_real]["cold_keep_extension"] = str(self.cold_keep_extension.get())
         self._cp[sec_real]["zip_level"] = str(normalize_zip_level(
-            level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL, strict=True
+            level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL,
+            strict=self._cp[sec_real]["export_compression"] == EXPORT_COMPRESSION_ZIP,
         ))
         self._cp[sec_real].pop("xz_level", None)
         self._cp[sec_real]["watch_poll_ms"] = self.watch_poll_ms.get().strip()
@@ -5195,7 +5777,8 @@ class DumpItApp(tk.Tk):
         self._cp[sec_real]["watch_export_on_start"] = str(self.watch_export_on_start.get())
 
         self._cp[sec_real]["patch_file"] = normalize_ui_path(self.patch_file.get())
-        self._cp[sec_real]["patch_target_dir"] = normalize_ui_path(self.patch_target_dir.get())
+        # Keep the legacy key for older versions, but never persist a separate target.
+        self._cp[sec_real]["patch_target_dir"] = normalize_ui_path(self.project_dir.get())
         self._cp[sec_real]["patch_strip_level"] = (self.patch_strip_level.get() or "1").strip() or "1"
         self._cp[sec_real]["patch_reverse"] = str(self.patch_reverse.get())
         self._cp[sec_real]["patch_backup"] = str(self.patch_backup.get())
@@ -5221,9 +5804,8 @@ class DumpItApp(tk.Tk):
         # refresh + ensure selection is valid, then apply
         selected = self._refresh_profile_combo(desired=active)
         self._apply_profile_to_ui(selected)
-        # failsafe: some Tk builds may render widgets after this point
-        self.after_idle(lambda s=selected: (not self._loading_ui) and self._apply_profile_to_ui(s))
         self._active_profile = selected
+        self._restore_profile_tabs(selected)
 
         # After loading config and profiles, rebuild batch list preferring saved selection
         if hasattr(self, "batch_list_frame"):
@@ -5234,10 +5816,10 @@ class DumpItApp(tk.Tk):
 
         self._log(f"Loaded config: {self.config_path}")
 
-    def _save_config(self, silent: bool = False) -> None:
+    def _save_config(self, silent: bool = False) -> bool:
+        temporary = None
         try:
             self._ensure_minimum_config()
-            # keep batch selection in sync with config on any save
             try:
                 self._store_batch_selection_to_config()
             except Exception:
@@ -5245,47 +5827,46 @@ class DumpItApp(tk.Tk):
             current = self.profile_name.get().strip() or "Default"
             self._write_ui_to_profile(current)
             self._cp[SECTION_APP]["active_profile"] = current
+            self._cp[SECTION_APP][APP_COLLAPSED_SECTIONS_KEY] = json.dumps(
+                sorted(self._collapsed_workspace_sections))
+            if self._geometry_ready and self.state() == "normal":
+                # Persist dimensions only: no +X+Y position suffix.
+                self._cp[SECTION_APP][APP_WINDOW_SIZE_KEY] = f"{self.winfo_width()}x{self.winfo_height()}"
+            if "_open_profiles" in vars(self):
+                self._cp[SECTION_APP][APP_OPEN_PROFILES_KEY] = json.dumps(self._open_profiles, ensure_ascii=False)
 
             ensure_parent_dir(self.config_path)
-            with self.config_path.open("w", encoding="utf-8") as f:
+            # Replace only after a complete write, so an interrupted save does not truncate the INI.
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+                                             dir=self.config_path.parent, prefix=".dumpit-",
+                                             suffix=".tmp", delete=False) as f:
+                temporary = Path(f.name)
                 self._cp.write(f)
-
+            os.replace(temporary, self.config_path)
             if not silent:
                 self._log(f"Saved config: {self.config_path}")
-                messagebox.showinfo("Saved", f"Profile saved:\n{current}\n\nConfig file:\n{self.config_path}")
+                self._set_workspace_status("PROFILE SAVED")
+            return True
         except Exception as e:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self._log(f"Config save failed: {e}")
+            self._set_workspace_status("CONFIG SAVE FAILED", error=True)
             if not silent:
                 messagebox.showerror("Error", str(e))
+            return False
 
     def _on_profile_selected(self, _evt=None) -> None:
-        if self._loading_ui:
-            return
-
-        old = getattr(self, "_active_profile", "Default") or "Default"
-        new = (self.profile_name.get() or "Default").strip() or "Default"
-
-        # Applica in idle per evitare glitch di update su alcuni Tk/OS
-        def _do_switch() -> None:
-            if self._loading_ui:
-                return
-
-            # salva i valori della UI nel profilo *precedente* (non in quello appena selezionato)
-            self._write_ui_to_profile(old)
-
-            # passa al nuovo profilo
-            self._cp[SECTION_APP]["active_profile"] = new
-            self._apply_profile_to_ui(new)
-            self._active_profile = new
-
-            # persisti su disco
-            self._save_config(silent=True)
-            self._log(f"Switched profile: {new}")
-
-        self.after_idle(_do_switch)
+        # Retained for old callers. Tab activation is synchronous.
+        new = self.profile_name.get().strip() or "Default"
+        self.profile_name.set(self._active_profile)
+        self._activate_profile_tab(new)
 
     def _profile_new(self) -> None:
-        name = simpledialog.askstring("New profile", "Profile name:")
-        name = sanitize_profile_name(name or "")
+        name = sanitize_profile_name(simpledialog.askstring("New profile", "Profile name:", parent=self) or "")
         if not name:
             return
         sec = self._profile_section(name)
@@ -5293,75 +5874,65 @@ class DumpItApp(tk.Tk):
             messagebox.showerror("Error", f"Profile already exists: {name}")
             return
 
-        # crea copiando i valori correnti (più comodo)
-        base_name = self.profile_name.get().strip() or "Default"
-        self._write_ui_to_profile(base_name)
-        base_sec = self._sec_ci(self._profile_section(base_name)) or self._profile_section(base_name)
-        if base_sec not in self._cp:
-            self._cp[base_sec] = {}
+        base = self._active_profile
+        try:
+            self._write_ui_to_profile(base)
+        except Exception as exc:
+            messagebox.showerror("Profile", str(exc))
+            return
+        base_sec = self._sec_ci(self._profile_section(base)) or self._profile_section(base)
         self._cp[sec] = dict(self._cp[base_sec])
-
-        self.profile_name.set(name)
-        self._cp[SECTION_APP]["active_profile"] = name
-        self._active_profile = name
-        self._refresh_profile_combo()
-        self._apply_profile_to_ui(name)
+        self._cp[sec]["patch_file"] = ""
+        if not self._activate_profile_tab(name):
+            self._cp.remove_section(sec)
+            return
+        self._refresh_batch_profile_list()
         self._save_config(silent=True)
         self._log(f"Created profile: {name}")
 
     def _profile_rename(self) -> None:
-        old = self.profile_name.get().strip()
-        if not old:
-            return
-        new = simpledialog.askstring("Rename profile", f"New name for '{old}':")
-        new = sanitize_profile_name(new or "")
+        old = self._active_profile
+        new = sanitize_profile_name(simpledialog.askstring("Rename profile", f"New name for '{old}':", parent=self) or "")
         if not new or new == old:
             return
-
         old_sec = self._sec_ci(self._profile_section(old)) or self._profile_section(old)
         new_sec = self._profile_section(new)
-
         if (self._sec_ci(new_sec) or new_sec) in self._cp:
             messagebox.showerror("Error", f"Profile already exists: {new}")
             return
-        if old_sec not in self._cp:
-            messagebox.showerror("Error", f"Profile not found: {old}")
+        try:
+            self._write_ui_to_profile(old)
+        except Exception as exc:
+            messagebox.showerror("Profile", str(exc))
             return
-
         self._cp[new_sec] = dict(self._cp[old_sec])
         self._cp.remove_section(old_sec)
-
+        self._open_profiles = [new if n == old else n for n in self._open_profiles]
         self.profile_name.set(new)
-        self._cp[SECTION_APP]["active_profile"] = new
         self._active_profile = new
-        self._refresh_profile_combo()
+        self._on_apply_patch_selection_changed()
+        self._refresh_batch_profile_list()
+        self._render_profile_tabs()
         self._save_config(silent=True)
         self._log(f"Renamed profile: {old} -> {new}")
 
     def _profile_delete(self) -> None:
-        name = self.profile_name.get().strip()
-        if not name:
-            return
+        name = self._active_profile
         names = self._get_profile_names()
         if len(names) <= 1:
             messagebox.showerror("Error", "You cannot delete the last profile.")
             return
-
         if not messagebox.askyesno("Delete profile", f"Delete profile '{name}'?"):
             return
-
+        replacement = next((n for n in self._open_profiles if n != name),
+                           next(n for n in names if n != name))
+        if not self._activate_profile_tab(replacement):
+            return
         sec = self._sec_ci(self._profile_section(name)) or self._profile_section(name)
-        if sec in self._cp:
-            self._cp.remove_section(sec)
-
-        # scegli un altro profilo come active
-        remaining = self._get_profile_names()
-        new_active = remaining[0] if remaining else "Default"
-        self.profile_name.set(new_active)
-        self._cp[SECTION_APP]["active_profile"] = new_active
-        self._active_profile = new_active
-        self._refresh_profile_combo()
-        self._apply_profile_to_ui(new_active)
+        self._cp.remove_section(sec)
+        self._open_profiles = [n for n in self._open_profiles if n != name]
+        self._refresh_batch_profile_list()
+        self._render_profile_tabs()
         self._save_config(silent=True)
         self._log(f"Deleted profile: {name}")
 
@@ -5375,6 +5946,7 @@ class DumpItApp(tk.Tk):
         self.header_full_path.set(False)
         self.export_format.set(DEFAULT_EXPORT_FORMAT)
         self.export_compression.set(DEFAULT_EXPORT_COMPRESSION)
+        self.cold_keep_extension.set(False)
         self.zip_level.set(DEFAULT_ZIP_LEVEL)
         self.output_file.set("")
         self.import_dump_file.set("")
@@ -5401,7 +5973,9 @@ class DumpItApp(tk.Tk):
             self._store_batch_selection_to_config()
         except Exception:
             pass
-        self._save_config(silent=True)
+        if not self._save_config(silent=True):
+            if not messagebox.askyesno("Save failed", "Configuration could not be saved. Exit anyway?"):
+                return
         self._cleanup_diff_temp_html(log=True)
         self.destroy()
 
@@ -5470,7 +6044,7 @@ class DumpItApp(tk.Tk):
         f = filedialog.askopenfilename(
             title=title,
             initialdir=initialdir,
-            filetypes=[("DumpIt dumps", "*.txt *.dump *.txt.zip *.dump.zip *.txt.xz *.dump.xz"), ("ZIP archives", "*.zip"), ("Legacy XZ archives", "*.xz"), ("Patch files", "*.patch"), ("All files", "*.*")],
+            filetypes=[("DumpIt dumps", "*.txt *.dump *.txt.zip *.dump.zip *.txt.xz *.dump.xz *.cold *.txt.cold *.dump.cold"), ("ZIP archives", "*.zip"), ("Legacy XZ archives", "*.xz"), ("Patch files", "*.patch"), ("All files", "*.*")],
         )
         if f:
             target.set(normalize_ui_path(f))
@@ -5594,72 +6168,42 @@ class DumpItApp(tk.Tk):
 
     # ---------- Apply Patch UI / Runner ----------
     def _build_apply_patch_tab(self, parent: ttk.Frame, pad: dict) -> None:
-        info = ttk.LabelFrame(parent, text="Apply patch — v7")
-        info.pack(fill="both", expand=True, **pad)
+        title = ttk.Label(parent, text="▾ APPLY PATCH", style="Patch.TLabelframe.Label", cursor="hand2")
+        title.pack(fill="x")
+        info = ttk.LabelFrame(parent, text="", style="Patch.TLabelframe", padding=(8, 5))
+        info.pack(fill="x", **pad)
+        title.bind("<Button-1>", lambda _event: self._toggle_workspace_section("patch", title, info))
+        self._workspace_section_widgets["patch"] = (title, info)
+        patch_row = ttk.Frame(info)
+        patch_row.pack(fill="x", pady=3)
+        ttk.Label(patch_row, text="Patch file").pack(side="left", padx=(3, 10))
+        ttk.Entry(patch_row, textvariable=self.patch_file).pack(side="left", fill="x", expand=True)
+        ttk.Button(patch_row, text="Browse…", command=self._browse_patch_file).pack(side="left", padx=(6, 0))
+        ttk.Separator(info).pack(fill="x", pady=5)
 
-        desc = ttk.Label(
-            info,
-            text=(
-                "Select one .patch/.diff file and one target folder. "
-                "This tab does not use Batch selection. Engine can be Git apply or DumpIt apply. "
-                "DumpIt apply is textual and transactional: failed hunks write nothing. "
-                "Preview opens a visual before/after diff without touching the target. "
-                "Auto-detect resolves once and the same mapping is reused by Preview/Dry run/Apply. "
-                "Reverse auto-detect reuses the recorded forward Apply receipt. "
-                "Results are written to the shared log below."
-            ),
-            wraplength=800,
-            justify="left",
+        bottom = ttk.Frame(info)
+        bottom.pack(fill="x", pady=2)
+        engine = ttk.Frame(bottom)
+        engine.pack(side="left")
+        ttk.Label(engine, text="Engine").grid(row=0, column=0, sticky="w", padx=3)
+        ttk.Combobox(engine, textvariable=self.patch_engine, values=("dumpit", "git"),
+                     state="readonly", width=9).grid(row=1, column=0, sticky="w", padx=3, pady=(2, 0))
+        ttk.Label(engine, text="Strip (-p)").grid(row=0, column=1, sticky="w", padx=3)
+        ttk.Entry(engine, textvariable=self.patch_strip_level, width=5).grid(row=1, column=1, sticky="w", padx=3, pady=(2, 0))
+        options = ttk.Frame(bottom)
+        options.pack(side="left", padx=(12, 4))
+        ttk.Checkbutton(options, text="Auto-detect", variable=self.patch_auto_detect).grid(row=0, column=0, sticky="w")
+        ttk.Checkbutton(options, text="Reverse (-R)", variable=self.patch_reverse).grid(row=0, column=1, sticky="w")
+        ttk.Checkbutton(options, text="Backup touched files", variable=self.patch_backup).grid(row=1, column=0, columnspan=2, sticky="w")
+        ttk.Button(bottom, text="APPLY PATCH", style="Patch.TButton",
+                   command=lambda: self._apply_patch_to_target(dry_run=False)).pack(side="right", padx=(6, 2))
+        ttk.Button(bottom, text="PREVIEW", command=self._preview_patch_changes).pack(
+            side="right", padx=(6, 0)
         )
-        desc.pack(fill="x", padx=4, pady=(2, 1))
 
-        patch_frame = ttk.LabelFrame(info, text="Patch file")
-        patch_frame.pack(fill="x", padx=4, pady=3)
-        ttk.Entry(patch_frame, textvariable=self.patch_file).pack(side="left", fill="x", expand=True, padx=4, pady=3)
-        ttk.Button(patch_frame, text="Browse…", command=self._browse_patch_file).pack(side="left", padx=4, pady=3)
-
-        target_frame = ttk.LabelFrame(info, text="Target folder")
-        target_frame.pack(fill="x", padx=4, pady=3)
-        ttk.Entry(target_frame, textvariable=self.patch_target_dir).pack(side="left", fill="x", expand=True, padx=4, pady=3)
-        ttk.Button(target_frame, text="Current", command=lambda: self._set_patch_target_to_current_project(log=True)).pack(side="left", padx=3, pady=3)
-        ttk.Button(target_frame, text="Browse…", command=self._browse_patch_target_dir).pack(side="left", padx=4, pady=3)
-
-        options = ttk.LabelFrame(info, text="Options")
-        options.pack(fill="x", padx=4, pady=3)
-        opt_grid = ttk.Frame(options)
-        opt_grid.pack(fill="x", padx=4, pady=3)
-
-        ttk.Label(opt_grid, text="Engine").grid(row=0, column=0, sticky="w", padx=3, pady=1)
-        engine_box = ttk.Combobox(
-            opt_grid,
-            textvariable=self.patch_engine,
-            values=("dumpit", "git"),
-            state="readonly",
-            width=9,
-        )
-        engine_box.grid(row=0, column=1, sticky="w", padx=3, pady=1)
-
-        ttk.Label(opt_grid, text="Strip (-p)").grid(row=1, column=0, sticky="w", padx=3, pady=1)
-        ttk.Entry(opt_grid, textvariable=self.patch_strip_level, width=7).grid(row=1, column=1, sticky="w", padx=3, pady=1)
-        ttk.Checkbutton(opt_grid, text="Reverse (-R)", variable=self.patch_reverse).grid(row=1, column=2, sticky="w", padx=4, pady=1)
-        ttk.Checkbutton(opt_grid, text="Auto-detect target/-p (Reverse uses receipt)", variable=self.patch_auto_detect).grid(row=2, column=0, columnspan=3, sticky="w", padx=3, pady=1)
-        ttk.Checkbutton(opt_grid, text="Backup touched files", variable=self.patch_backup).grid(row=3, column=0, columnspan=3, sticky="w", padx=3, pady=1)
-
-        target_status = ttk.LabelFrame(info, text="Requested / resolved mapping")
-        target_status.pack(fill="x", padx=4, pady=3)
-        target_row = ttk.Frame(target_status)
-        target_row.pack(fill="x", padx=4, pady=3)
-        self.lbl_apply_patch_target = ttk.Label(target_row, text="No target loaded.", wraplength=760, justify="left")
-        self.lbl_apply_patch_target.pack(side="left", fill="x", expand=True)
-        ttk.Button(target_row, text="Refresh", command=self._refresh_apply_patch_target).pack(side="right", padx=4)
-
-        actions = ttk.Frame(info)
-        actions.pack(fill="x", padx=4, pady=3)
-        ttk.Button(actions, text="Preview", command=self._preview_patch_changes).pack(side="left", padx=4)
-        ttk.Button(actions, text="Dry run", command=lambda: self._apply_patch_to_target(dry_run=True)).pack(side="left", padx=4)
-        ttk.Button(actions, text="Apply", command=lambda: self._apply_patch_to_target(dry_run=False)).pack(side="left", padx=4)
-        ttk.Button(actions, text="Copy log", command=self._copy_current_apply_patch_log_to_clipboard).pack(side="left", padx=4)
-
+        # Existing resolution methods update this diagnostic label, not a second
+        # editable target field. Actual mapping is still shown before Apply.
+        self.lbl_apply_patch_target = ttk.Label(info, text="No target loaded.", justify="left")
         self._refresh_apply_patch_target()
 
     def _browse_patch_file(self) -> None:
@@ -5704,9 +6248,11 @@ class DumpItApp(tk.Tk):
                 self._log(f"Patch file selected by drop: {p}")
                 return
             if p.is_dir():
-                self.patch_target_dir.set(normalize_ui_path(str(p)))
-                self._refresh_apply_patch_target()
-                self._log(f"Patch target selected by drop: {p}")
+                if messagebox.askyesno("Change project folder",
+                                       f"Use this folder for both Export and Apply Patch?\n\n{p}"):
+                    self.project_dir.set(normalize_ui_path(str(p)))
+                    self._suggest_output_if_default()
+                    self._log(f"Project selected by drop: {p}")
                 return
         if paths:
             self._log("Drop ignored: no .patch/.diff file or folder found.")
@@ -5966,6 +6512,10 @@ class DumpItApp(tk.Tk):
 
     def _set_apply_patch_status(self, text: str) -> None:
         self._apply_patch_status_text = text or ""
+        if text.startswith("Patch ") and "failed." in text:
+            self._set_workspace_status("PATCH FAILED", error=True)
+        elif text.startswith("Patch apply completed."):
+            self._set_workspace_status("PATCH COMPLETE")
 
     def _copy_apply_patch_status(self) -> None:
         # Compatibility helper for older bindings; the Apply Patch tab now exposes Copy log.
@@ -6229,7 +6779,7 @@ class DumpItApp(tk.Tk):
         f = filedialog.askopenfilename(
             title="Select DumpIt dump file",
             initialdir=initialdir,
-            filetypes=[("DumpIt dumps", "*.txt *.dump *.txt.zip *.dump.zip *.txt.xz *.dump.xz"), ("ZIP archives", "*.zip"), ("Legacy XZ archives", "*.xz"), ("All files", "*.*")],
+            filetypes=[("DumpIt dumps", "*.txt *.dump *.txt.zip *.dump.zip *.txt.xz *.dump.xz *.cold *.txt.cold *.dump.cold"), ("ZIP archives", "*.zip"), ("Legacy XZ archives", "*.xz"), ("All files", "*.*")],
         )
         if f:
             self.import_dump_file.set(normalize_ui_path(f))
@@ -6264,6 +6814,15 @@ class DumpItApp(tk.Tk):
 
     def _build_import_plan_from_ui(self) -> DumpImportPlan:
         dump_path, target_root = self._get_import_paths()
+        if target_root.exists() and not target_root.is_dir():
+            raise ValueError(f"Target path is not a folder: {target_root}")
+
+        # Validate and plan before creating a previously absent target folder.
+        plan = build_dump_import_plan(
+            dump_path=dump_path,
+            target_root=target_root,
+            overwrite_existing=bool(self.import_overwrite.get()),
+        )
         if not target_root.exists():
             if not messagebox.askyesno("Import Dump", f"Target folder does not exist. Create it?\n\n{target_root}"):
                 raise ValueError("Target folder does not exist.")
@@ -6271,11 +6830,6 @@ class DumpItApp(tk.Tk):
         if not target_root.is_dir():
             raise ValueError(f"Target path is not a folder: {target_root}")
 
-        plan = build_dump_import_plan(
-            dump_path=dump_path,
-            target_root=target_root,
-            overwrite_existing=bool(self.import_overwrite.get()),
-        )
         self._last_import_plan = plan
         return plan
 
@@ -6452,11 +7006,18 @@ class DumpItApp(tk.Tk):
         add_timestamp = self.add_timestamp.get()
         keep_old = self._parse_timestamp_keep_old()
         out = normalize_ui_path(self.output_file.get().strip())
+        compression_var = vars(self).get("export_compression")
+        compression = normalize_export_compression(
+            compression_var.get() if compression_var is not None else DEFAULT_EXPORT_COMPRESSION,
+            strict=True,
+        )
         out_path = resolve_export_output_path(
             root,
             out,
             add_timestamp,
             normalize_export_format(self.export_format.get(), strict=True),
+            compression,
+            cold_keep_extension=self.cold_keep_extension.get(),
         )
         return root, out_path, patterns, exclude_dirs, self.skip_binary.get(), self.header_full_path.get(), add_timestamp, keep_old
 
@@ -6683,8 +7244,14 @@ class DumpItApp(tk.Tk):
         compression = normalize_export_compression(
             compression_var.get() if compression_var is not None else DEFAULT_EXPORT_COMPRESSION, strict=True
         )
-        zip_level = normalize_zip_level(level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL, strict=True)
-        out_path = resolve_export_output_path(root, out, add_timestamp, export_format, compression)
+        zip_level = normalize_zip_level(
+            level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL,
+            strict=compression == EXPORT_COMPRESSION_ZIP,
+        )
+        out_path = resolve_export_output_path(
+            root, out, add_timestamp, export_format, compression,
+            cold_keep_extension=self.cold_keep_extension.get(),
+        )
         exclude_files = build_output_exclude_files(out_path, add_timestamp)
 
         included, skipped = export_to_file(
@@ -6699,6 +7266,7 @@ class DumpItApp(tk.Tk):
             export_format=export_format,
             compression=compression,
             zip_level=zip_level,
+            cold_keep_extension=self.cold_keep_extension.get(),
         )
 
         deleted_old = 0
@@ -6888,7 +7456,10 @@ class DumpItApp(tk.Tk):
 
         compression = normalize_export_compression(s.get("export_compression", DEFAULT_EXPORT_COMPRESSION))
         out_str = normalize_ui_path(s.get("output_file", "").strip())
-        out_path = resolve_export_output_path(root, out_str, add_timestamp, export_format, compression)
+        out_path = resolve_export_output_path(
+            root, out_str, add_timestamp, export_format, compression,
+            cold_keep_extension=s.getboolean("cold_keep_extension", fallback=False),
+        )
 
         return root, out_path, include_patterns, exclude_dirs, skip_binary, header_full_path, add_timestamp, keep_old, export_format
 
@@ -6902,9 +7473,11 @@ class DumpItApp(tk.Tk):
         if actual not in cp:
             return DEFAULT_EXPORT_COMPRESSION, int(DEFAULT_ZIP_LEVEL)
         profile = cp[actual]
+        compression = normalize_export_compression(profile.get("export_compression", DEFAULT_EXPORT_COMPRESSION))
         return (
-            normalize_export_compression(profile.get("export_compression", DEFAULT_EXPORT_COMPRESSION)),
-            normalize_zip_level(profile.get("zip_level", profile.get("xz_level", DEFAULT_ZIP_LEVEL)), strict=True),
+            compression,
+            normalize_zip_level(profile.get("zip_level", profile.get("xz_level", DEFAULT_ZIP_LEVEL)),
+                                strict=compression == EXPORT_COMPRESSION_ZIP),
         )
 
     def _set_batch_running(self, running: bool) -> None:
@@ -6977,6 +7550,9 @@ class DumpItApp(tk.Tk):
                     export_format=export_format,
                     compression=compression,
                     zip_level=zip_level,
+                    cold_keep_extension=(self._cp[self._sec_ci(self._profile_section(name)) or self._profile_section(name)]
+                                         .getboolean("cold_keep_extension", fallback=False)
+                                         if getattr(self, "_cp", None) is not None else False),
                 )
                 cleanup_msg = ""
                 if add_timestamp:
