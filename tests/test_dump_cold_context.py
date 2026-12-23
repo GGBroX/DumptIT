@@ -33,6 +33,7 @@ from dumpit_tool.cold_decoder_text import DECODER_TEXT
 from dumpit_tool.cold_graph import build_dependency_graph, resolve_targets
 from dumpit_tool.cold_levels import GRAPH_PATH, INDEX_PATH, build_index
 from dumpit_tool.cold_structure import build_structure_index, validate_structure_index
+from tests.cold_legacy_fixtures import write_legacy_l5_fixture
 
 
 def _sources() -> dict[str, bytes]:
@@ -93,8 +94,15 @@ class ColdContextTests(unittest.TestCase):
         base = Path(cls.temporary.name)
         cls.l5_archive = base / "l5.cold"
         cls.l6_archive = base / "l6.cold"
-        gui._write_cold_dump_atomic(cls.l5_archive, cls.sources, cold_level="L5")
-        gui._write_cold_dump_atomic(cls.l6_archive, cls.sources, cold_level="L6")
+        write_legacy_l5_fixture(cls.l5_archive, cls.sources)
+        # Repacked L5 indexed fixture must retain its mandatory 0.4.0 decoder floor.
+        with cls.l5_archive.open("rb") as stream:
+            repacked_payloads = cold.decode_cold(stream)
+        with cls.l6_archive.open("wb") as stream:
+            cold.write_cold(
+                repacked_payloads, stream, method="zlib", decoder_min="0.4.0",
+                instructions=b"DUMP-COLD/1 | L5 | Repacked indexed L5 fixture.\n",
+            )
         cls.decoder = base / "DumpIt_COLD_L6_decoder.txt"
         cls.decoder.write_text(DECODER_TEXT, encoding="utf-8", newline="\n")
 
@@ -156,7 +164,7 @@ class ColdContextTests(unittest.TestCase):
     def test_actual_budget_lossless_continuation_and_cursor_binding(self):
         full = self._full("pkg/a.py", depth=1)
         selected = None
-        for budget in range(32768, 131073, 1024):
+        for budget in range(8192, 32769, 1024):
             try:
                 page = self._call("pkg/a.py", depth=1, output_bytes=budget, limit=100)
             except cold.ColdArchiveError:
@@ -301,8 +309,9 @@ class ColdContextTests(unittest.TestCase):
         missing = self._full("term_without_any_match")
         self.assertEqual(missing["selection"]["direct_files"], 0)
         self.assertTrue(any("No task term matched" in warning for warning in missing["warnings"]))
-        with self.assertRaises(cold.NavigationResourceError):
-            self._call("run", max_bytes=1)
+        bounded = self._call("run", max_bytes=1)
+        self.assertIn("source_read_budget", bounded["selection"]["omission_counts"])
+        self.assertLessEqual(bounded["resources"]["source_bytes_extracted"], 1)
         for kwargs in ({"depth": -1}, {"depth": 5}, {"context_lines": -1}, {"context_lines": 17}):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 self._call("run", **kwargs)
@@ -328,7 +337,7 @@ class ColdContextTests(unittest.TestCase):
 
     def test_legacy_context_is_explicit_and_l3_l4_fail_closed(self):
         legacy_files = dict(self.sources)
-        legacy_files[INDEX_PATH] = build_index(self.sources, "L6")
+        legacy_files[INDEX_PATH] = build_index(self.sources, "L6", allow_legacy=True)
         legacy = cold.encode_cold(legacy_files)
         result = cold.context_cold(io.BytesIO(legacy), "run")
         self.assertEqual(result["compatibility"], "LEGACY_READ_ONLY_UNBUDGETED")
@@ -365,12 +374,48 @@ class ColdContextTests(unittest.TestCase):
         self.assertEqual(standalone.returncode, 0, standalone.stderr)
         self.assertEqual(standalone.stdout, integrated.stdout)
         self.assertEqual(standalone.stderr, integrated.stderr)
-        self.assertEqual(json.loads(standalone.stdout)["schema"], SCHEMA)
+        from dumpit_tool.cold_levels import CONTEXT_RESULT_SCHEMA
+        self.assertEqual(json.loads(standalone.stdout)["schema"], CONTEXT_RESULT_SCHEMA)
 
     def test_context_does_not_parse_or_execute_archived_python(self):
         with mock.patch("ast.parse", side_effect=AssertionError("archived Python parsed")):
             result = self._call("run", output_bytes=65536)
+        from dumpit_tool.cold_levels import CONTEXT_RESULT_SCHEMA
+        self.assertEqual(result["schema"], CONTEXT_RESULT_SCHEMA)
+
+    def test_indexed_path_does_not_read_entire_source_inventory(self):
+        # The complete corpus exceeds max_bytes; only matching source files
+        # should be extracted, without a global source inventory scan.
+        full_corpus = sum(len(data) for data in self.sources.values())
+        self.assertGreater(full_corpus, 512)
+        result = self._full("pkg/b.py", depth=0, max_bytes=512)
+        from dumpit_tool.cold_levels import CONTEXT_RESULT_SCHEMA
+        self.assertEqual(result["schema"], CONTEXT_RESULT_SCHEMA)
+        self.assertEqual(result["implementation"], "PRECOMPUTED_INDEX_SELECTIVE_RETRIEVAL")
+        self.assertLess(result["resources"]["source_bytes_extracted"], full_corpus)
+        self.assertLessEqual(result["resources"]["source_bytes_extracted"], 512)
+        self.assertTrue(any(item["type"] == "excerpt" and item["path"] == "pkg/b.py"
+                            for item in result["items"]))
+
+    def test_historical_graph_without_context_index_remains_readable(self):
+        historical = {path: data for path, data in self.sources.items()}
+        historical[INDEX_PATH] = self.structure_raw
+        historical[GRAPH_PATH] = self.graph_raw
+        archive = cold.encode_cold(historical, decoder_min="0.3.0")
+        result = cold.context_cold(io.BytesIO(archive), "run", output_bytes=None)
         self.assertEqual(result["schema"], SCHEMA)
+        self.assertGreater(result["selection"]["source_bytes_scanned"], 0)
+        self.assertTrue(any(item["type"] == "excerpt" for item in result["items"]))
+
+    def test_original_line_offsets_are_verified_in_indexed_context(self):
+        result = self._full("pkg/crlf.py", depth=0)
+        excerpts = [item for item in result["items"] if item["type"] == "excerpt"
+                    and item["path"] == "pkg/crlf.py"]
+        self.assertTrue(excerpts)
+        for item in excerpts:
+            raw = self.sources[item["path"]][item["byte_start"]:item["byte_end"]]
+            self.assertEqual(item["text"].encode("utf-8"), raw)
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), item["excerpt_sha256"])
 
 
 if __name__ == "__main__":

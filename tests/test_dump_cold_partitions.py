@@ -37,6 +37,7 @@ from dumpit_tool.cold_levels import GRAPH_PATH, INDEX_PATH, build_index
 from dumpit_tool.cold_payloads import FilePayload
 from dumpit_tool.cold_structure import build_structure_index
 from tests.test_dump_cold_graph import _sources
+from tests.cold_legacy_fixtures import write_legacy_l5_fixture
 
 
 @contextlib.contextmanager
@@ -74,8 +75,8 @@ class ColdPartitionTests(unittest.TestCase):
         cls.legacy_archive = base / "legacy.cold"
         cls.v1_archive = base / "partitioned-v1.cold"
         with partition_options():
-            gui._write_cold_dump_atomic(cls.archive, cls.sources, cold_level="L6")
-            gui._write_cold_dump_atomic(cls.second, cls.sources, cold_level="L6")
+            write_legacy_l5_fixture(cls.archive, cls.sources)
+            write_legacy_l5_fixture(cls.second, cls.sources)
             v1_payloads, _manifest = cold_partitions.build_partitioned_dependency_graph(
                 cls.sources, cls.structure_raw, base / "v1-spool", compact=False,
             )
@@ -123,7 +124,7 @@ class ColdPartitionTests(unittest.TestCase):
         self.assertEqual(self.archive.read_bytes(), self.second.read_bytes())
         with partition_options(), self.archive.open("rb") as stream:
             header = cold.info_cold(stream)["header"]
-            self.assertEqual(header["decoder_min"], "0.3.0")
+            self.assertEqual(header["decoder_min"], "0.4.0")
             verified = cold.verify_cold(stream)
             self.assertEqual(verified["verification_scope"], "FULL")
             manifest = json.loads(cold.extract_cold(stream, GRAPH_PATH))
@@ -167,9 +168,9 @@ class ColdPartitionTests(unittest.TestCase):
     def test_small_graph_export_uses_compact_storage_without_limit_override(self):
         with tempfile.TemporaryDirectory() as folder:
             archive = Path(folder) / "small.cold"
-            gui._write_cold_dump_atomic(archive, self.sources, cold_level="L5")
+            write_legacy_l5_fixture(archive, self.sources)
             with archive.open("rb") as stream:
-                self.assertEqual(cold.info_cold(stream)["header"]["decoder_min"], "0.3.0")
+                self.assertEqual(cold.info_cold(stream)["header"]["decoder_min"], "0.4.0")
                 manifest = json.loads(cold.extract_cold(stream, GRAPH_PATH))
                 self.assertEqual(manifest["schema"], cold_partitions.SCHEMA)
                 self.assertEqual(manifest["coverage"]["relations"], len(self.legacy["edges"]))
@@ -265,9 +266,11 @@ class ColdPartitionTests(unittest.TestCase):
         self.assertEqual(partitioned["evidence"]["graph_storage"], "PARTITIONED")
         with self.legacy_archive.open("rb") as stream:
             legacy = cold.context_cold(stream, "run", depth=2, output_bytes=None)
+        # Ranked direct excerpts may be ordered differently by L5's indexed
+        # retrieval. The evidence and byte-identical slices must remain intact.
         self.assertEqual(
-            [item["id"] for item in partitioned["items"]],
-            [item["id"] for item in legacy["items"]],
+            sorted(item["id"] for item in partitioned["items"]),
+            sorted(item["id"] for item in legacy["items"]),
         )
         for item in partitioned["items"]:
             if item["type"] != "excerpt":
@@ -357,7 +360,7 @@ class ColdPartitionTests(unittest.TestCase):
         reserved = ".dumpit-cold/graph/partitions/000000/manifest.json"
         with self.assertRaisesRegex(ValueError, "Reserved COLD path"):
             gui._write_cold_dump_atomic(
-                self.archive.with_name("reserved.cold"), {reserved: b"data"}, cold_level="L6",
+                self.archive.with_name("reserved.cold"), {reserved: b"data"}, cold_level="L5",
             )
         with self.assertRaisesRegex(ValueError, "Reserved COLD path"):
             build_index({reserved: b"data"}, "L4")
@@ -376,7 +379,7 @@ class ColdPartitionTests(unittest.TestCase):
     def test_standalone_and_integrated_partitioned_commands_are_equivalent(self):
         archive = self.archive.with_name("standalone-partitioned.cold")
         with mock.patch.object(cold_graph, "MAX_EDGES", 4):
-            gui._write_cold_dump_atomic(archive, self.sources, cold_level="L6")
+            write_legacy_l5_fixture(archive, self.sources)
         commands = (
             ("verify", archive),
             ("structure", archive, "pkg/a.py", "--output-bytes", 65536),

@@ -106,7 +106,7 @@ class ColdExportTests(unittest.TestCase):
             root.mkdir()
             raw = root / "result.txt"
             out = e.resolve_export_output_path(root, str(raw), False, "llm", "cold")
-            self.assertEqual(out.name, "result_LLM.txt.cold")
+            self.assertEqual(out.name, "result_LLM_L5.txt.cold")
             self.assertEqual(
                 e.resolve_export_output_path(root, str(out), False, "llm", "cold"),
                 out,
@@ -115,10 +115,18 @@ class ColdExportTests(unittest.TestCase):
                 e.resolve_export_output_path(root, str(out), False, "llm", "zip").name,
                 "result_LLM.txt.zip",
             )
+            self.assertEqual(
+                e.resolve_export_output_path(root, str(out), False, "llm", "none").name,
+                "result_LLM.txt",
+            )
+            self.assertEqual(
+                e.resolve_export_output_path(root, str(out), True, "llm", "cold").name.split("_")[-1],
+                "L5.txt.cold",
+            )
             stamped = e.add_timestamp_to_output_path(
                 out, datetime(2026, 12, 20, 12, 16, 25)
             )
-            self.assertEqual(stamped.name, "result_LLM_2026-12-20_121625.txt.cold")
+            self.assertEqual(stamped.name, "result_LLM_L5_2026-12-20_121625.txt.cold")
 
             app = object.__new__(e.DumpItApp)
             app._cp = configparser.ConfigParser()
@@ -233,7 +241,7 @@ class ColdExportTests(unittest.TestCase):
             app.export_compression = _Var("cold")
             app._parse_timestamp_keep_old = lambda: 10
             settings = e.DumpItApp._get_current_ui_export_settings(app)
-            self.assertEqual(settings[1].name, "watch_LLM.txt.cold")
+            self.assertEqual(settings[1].name, "watch_LLM_L5.txt.cold")
 
 
 if __name__ == "__main__":

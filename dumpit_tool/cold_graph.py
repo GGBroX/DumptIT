@@ -522,13 +522,30 @@ class _GraphBuilder:
                 unresolved_if_empty=True,
             )
 
-    def scan_python(self, path: str, text: str) -> None:
+    def scan_python(
+        self,
+        path: str,
+        text: str,
+        *,
+        tree: ast.AST | None = None,
+        line_offset: int = 0,
+        scope: str | None = None,
+        class_scope: str | None = None,
+        skip_root_class: bool = False,
+    ) -> None:
         self.current_path = path
-        try:
-            tree = ast.parse(text)
-        except (SyntaxError, ValueError, RecursionError, MemoryError):
-            self.warnings[path].add("python_parse_failed")
-            return
+        if tree is None:
+            try:
+                tree = ast.parse(text)
+            except (SyntaxError, ValueError, RecursionError, MemoryError):
+                self.warnings[path].add("python_parse_failed")
+                return
+        elif line_offset:
+            for node in ast.walk(tree):
+                if hasattr(node, "lineno"):
+                    node.lineno += line_offset
+                if hasattr(node, "end_lineno") and node.end_lineno is not None:
+                    node.end_lineno += line_offset
         self.prepare_python_imports(path, tree)
         self.warnings[path].update({"static_resolution_conservative", "dynamic_analysis_not_exhaustive"})
 
@@ -622,9 +639,19 @@ class _GraphBuilder:
             for child in ast.iter_child_nodes(node):
                 visit(child, scope, class_id)
 
-        module = self.module_id(path) or self.file_nodes[path]
+        if skip_root_class:
+            if (
+                scope is None or class_scope is None or len(tree.body) != 1
+                or not isinstance(tree.body[0], ast.ClassDef)
+                or tree.body[0].name != "_DUMPIT_STREAM_CONTAINER"
+            ):
+                raise ValueError("Invalid synthetic Python class fragment")
+            for child in tree.body[0].body:
+                visit(child, scope, class_scope)
+            return
+        module = scope or self.module_id(path) or self.file_nodes[path]
         for child in ast.iter_child_nodes(tree):
-            visit(child, module, None)
+            visit(child, module, None if scope is None else class_scope)
 
     def scan_lexical_imports(self, path: str) -> None:
         entry = self.entries[path]

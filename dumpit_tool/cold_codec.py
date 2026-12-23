@@ -28,13 +28,14 @@ import lzma
 import re
 import struct
 import sys
+import types
 import unicodedata
 import zlib
 from typing import BinaryIO, Callable, Iterable, Mapping, Iterator
 from . import cold_unicode_15_1 as _unicode
 from .cold_payloads import Payload, as_payload, payloads_equal
 
-DECODER_VERSION = "0.3.0"
+DECODER_VERSION = "0.4.0"
 DEFAULT_ARCHIVE_DECODER_MIN = "0.1.0"
 FORMAT = "DUMP-COLD/1"
 MAGIC = b"DUMP-COLD/1\n"
@@ -632,6 +633,13 @@ class _Index:
 
 
 class _Decoder:
+    def __new__(cls, stream: BinaryIO):
+        if cls is _Decoder and _is_cold2(stream):
+            adapter = _Cold2DecoderAdapter.__new__(_Cold2DecoderAdapter)
+            adapter.__init__(stream)
+            return adapter
+        return super().__new__(cls)
+
     def __init__(self, stream: BinaryIO):
         self.archive = _Archive(stream)
         self.header: dict[str, object] | None = None
@@ -821,6 +829,141 @@ class _Decoder:
             "size": index.segment_sizes[segment],
             "sha256": index.segment_hashes[segment].hex(),
         }
+
+
+def _cold2_metadata_json(value: object) -> bytes:
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")
+
+
+class _Cold2Directory:
+    """Legacy directory view over verified COLD/2 source leaf pages."""
+
+    def __init__(self, reader: object) -> None:
+        self._reader = reader
+        self._refs = []
+        self._entries: list[dict[str, object]] = []
+        first_record = 0
+        for page, ref in enumerate(self._leaf_refs(reader, reader.root["source_index"])):
+            value = reader._page(ref, "sources")
+            records = len(value["entries"])
+            self._refs.append(ref)
+            self._entries.append({
+                "page": page, "offset": int(ref["offset"]),
+                "bytes": int(ref["length"]), "records": records,
+                "first_record": first_record,
+                "last_record": first_record + records - 1,
+                "sha256": ref["sha256"],
+                "first": ref["first"], "last": ref["last"],
+            })
+            first_record += records
+
+    @staticmethod
+    def _leaf_refs(reader: object, ref: object):
+        if ref is None:
+            return
+        stack = [ref]
+        while stack:
+            current = stack.pop()
+            page = reader._page(current, "sources")
+            if page["type"] == "leaf":
+                yield current
+            else:
+                stack.extend(reversed(page["children"]))
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def entry(self, page: int) -> dict[str, object]:
+        if type(page) is not int or not 0 <= page < len(self._entries):
+            _fail("Page index out of range")
+        return dict(self._entries[page])
+
+
+class _Cold2Index:
+    """Resident compatibility view for legacy non-structural navigation only."""
+
+    def __init__(self, reader: object) -> None:
+        self.logical_global = array("Q")
+        self.logical_ids = array("Q")
+        self.logical_kinds = array("B")
+        self.logical_paths: list[str] = []
+        self.logical_path_ids: list[str] = []
+        self.logical_sizes = array("Q")
+        self.logical_hashes: list[bytes] = []
+        self.logical_targets = array("Q")
+        self.logical_seg_starts = array("Q", [0])
+        self.logical_segments = array("Q")
+        self.segment_count = int(reader.root["segment_count"])
+        for logical, (path, desc) in enumerate(reader.files(), start=1):
+            _normalized, identity = _path_id(path)
+            self.logical_global.append(logical)
+            self.logical_ids.append(logical)
+            self.logical_kinds.append(2)
+            self.logical_paths.append(path)
+            self.logical_path_ids.append(identity)
+            self.logical_sizes.append(int(desc["size"]))
+            self.logical_hashes.append(bytes.fromhex(desc["sha256"]))
+            self.logical_targets.append(0)
+            self.logical_seg_starts.append(0)
+
+    @property
+    def logical_count(self) -> int:
+        return len(self.logical_ids)
+
+
+class _Cold2DecoderAdapter:
+    """Adapt legacy metadata navigation without changing COLD/1 parsing.
+
+    Structural L4 queries do not use this resident catalog; they use the lazy
+    COLD/2 APIs below. This adapter preserves existing lexical commands while
+    their streaming migration remains assigned to LARGE-D/E.
+    """
+
+    def __init__(self, stream: BinaryIO) -> None:
+        from . import cold_codec_v2
+        self.reader = cold_codec_v2.Reader(stream)
+        self.archive = types.SimpleNamespace(size=self.reader.size)
+        self.header: dict[str, object] | None = None
+        self.limits = {
+            "verify_bytes": UINT64_MAX, "extract_bytes": UINT64_MAX,
+            "file_bytes": UINT64_MAX, "segments_per_extract": UINT64_MAX,
+        }
+        self.directory = _Cold2Directory(self.reader)
+        self.index: _Cold2Index | None = None
+        self.manifest_sha256 = hashlib.sha256(
+            _cold2_metadata_json(self.reader.root),
+        ).hexdigest()
+
+    def parse_header(self) -> dict[str, object]:
+        self.header = self.reader.root
+        return self.header
+
+    def parse_directory(self) -> _Cold2Directory:
+        return self.directory
+
+    def validate_structure(self) -> _Cold2Index:
+        if self.index is None:
+            self.index = _Cold2Index(self.reader)
+        return self.index
+
+    def read_page(self, page: int) -> tuple[list[object], list[bytes]]:
+        entry = self.directory.entry(page)
+        ref = self.directory._refs[page]
+        value = self.reader._page(ref, "sources")
+        records = [dict(item) for item in value["entries"]]
+        lines = [_cold2_metadata_json(item) + b"\n" for item in records]
+        return records, lines
+
+    def navigation_archive_id(self) -> str:
+        cached = getattr(self, "_navigation_archive_id", None)
+        if cached is None:
+            digest = hashlib.sha256(b"DUMP-COLD-NAVIGATION-COLD2\x00")
+            digest.update(_cold2_metadata_json(self.reader.root))
+            cached = digest.hexdigest()
+            setattr(self, "_navigation_archive_id", cached)
+        return str(cached)
 
 
 def _read_b85_lines(decoder: _Decoder, segment: int, first_line: int, last_line: int) -> bytes:
@@ -1178,6 +1321,26 @@ def _extract_with_report(decoder: _Decoder, path: str) -> tuple[bytes, dict[str,
 
 def _extract_logical_with_report(decoder: _Decoder, requested: int) -> tuple[bytes, dict[str, object]]:
     """Extract one indexed logical path without repeating a linear path lookup."""
+    if isinstance(decoder, _Cold2DecoderAdapter):
+        index = decoder.validate_structure()
+        path = index.logical_paths[requested]
+        desc = decoder.reader.file(path)
+        output = bytearray()
+        segments = 0
+        for chunk in decoder.reader.iter_file(path):
+            output.extend(chunk)
+            segments += 1
+        data = bytes(output)
+        if len(data) != desc["size"] or hashlib.sha256(data).hexdigest() != desc["sha256"]:
+            _fail("COLD/2 logical file size or SHA-256 mismatch")
+        return data, {
+            "path": path, "id": int(index.logical_ids[requested]), "target_id": None,
+            "size": len(data), "sha256": desc["sha256"],
+            "segments_decoded": segments, "bytes_decoded": len(data),
+            "verification_scope": "SELECTIVE", "structural_scope": "FULL",
+            "payload_scope": "SELECTIVE", "authenticity": "UNVERIFIED",
+            "source_fidelity": "UNVERIFIED",
+        }
     index = decoder.index
     assert index is not None
     logical = requested
@@ -1365,8 +1528,12 @@ def write_cold(
     instructions: bytes = _DEFAULT_INSTRUCTIONS,
     limits: Mapping[str, int] | None = None,
     decoder_min: str = DEFAULT_ARCHIVE_DECODER_MIN,
+    observer=None,
 ) -> dict[str, object]:
     """Write deterministic COLD/1 from bytes or bounded-memory payload sources."""
+    if observer is not None:
+        observer.checkpoint()
+        observer.phase_started("archive_serialization", unit_name="bytes")
     if method not in METHODS:
         _fail("Unknown compression method")
     if not isinstance(decoder_min, str) or not _VERSION_RE.fullmatch(decoder_min):
@@ -1386,7 +1553,14 @@ def write_cold(
 
     normalized: list[tuple[str, Payload]] = []
     identities: set[str] = set()
-    for raw_path, value in files.items():
+    for file_index, (raw_path, value) in enumerate(files.items(), 1):
+        if observer is not None:
+            observer.checkpoint()
+            if file_index % 256 == 0:
+                observer.emit(
+                    "PHASE_PROGRESS", "archive_serialization",
+                    unit_name="files", current_item=str(raw_path),
+                )
         path, identity = _path_id(raw_path)
         if identity in identities:
             _fail("Unicode path identity collision")
@@ -1404,7 +1578,10 @@ def write_cold(
     logical_sizes: list[int] = []
     dedup: dict[tuple[int, str], list[tuple[int, Payload]]] = {}
     next_id = 1
-    for path, payload in normalized:
+    planned_bytes = 0
+    for file_index, (path, payload) in enumerate(normalized, 1):
+        if observer is not None:
+            observer.checkpoint()
         size = payload.size
         sha = payload.sha256
         key = (size, sha)
@@ -1422,6 +1599,7 @@ def write_cold(
             logical_sizes.append(size)
             continue
 
+        planned_bytes += size
         file_id = next_id
         next_id += 1
         dedup.setdefault(key, []).append((file_id, payload))
@@ -1438,6 +1616,8 @@ def write_cold(
         planned_digest = hashlib.sha256()
         planned_size = 0
         for chunk_index, segment_id in enumerate(segment_ids):
+            if observer is not None:
+                observer.checkpoint()
             chunk = payload.read_segment(chunk_index, selected_limits["segment_bytes"])
             expected = min(selected_limits["segment_bytes"], size - chunk_index * selected_limits["segment_bytes"])
             if len(chunk) != expected:
@@ -1459,6 +1639,12 @@ def write_cold(
         if planned_size != size or planned_digest.hexdigest() != payload.sha256:
             _fail("Payload identity changed while being read")
 
+    if observer is not None:
+        observer.set_metric("archive_planned_bytes", planned_bytes)
+        observer.emit(
+            "PHASE_PROGRESS", "archive_serialization",
+            completed_units=0, total_units=planned_bytes, unit_name="bytes",
+        )
     if len(records) > selected_limits["record_count"]:
         _fail("Too many manifest records")
     if sum(logical_sizes) > selected_limits["verify_bytes"]:
@@ -1472,7 +1658,12 @@ def write_cold(
     for page in pages:
         stream.write(page)
     segment_records = [record for record in records if record.get("type") == "segment"]
+    processed_bytes = 0
+    compressed_total = 0
+    compressed_segments = 0
     for record, (payload, chunk_index) in zip(segment_records, sources):
+        if observer is not None:
+            observer.checkpoint()
         chunk = payload.read_segment(chunk_index, selected_limits["segment_bytes"])
         if len(chunk) != record["size"] or hashlib.sha256(chunk).hexdigest() != record["sha256"]:
             _fail("Payload changed between archive planning and writing")
@@ -1482,7 +1673,21 @@ def write_cold(
         encoded, stored = _write_b85_wrapped(stream, compressed)
         if encoded != record["encoded_bytes"] or stored != record["stored_bytes"]:
             _fail("Non-deterministic Base85 output length")
+        processed_bytes += int(record["size"])
+        compressed_total += len(compressed)
+        compressed_segments += 1
+        if observer is not None:
+            observer.progress(
+                "archive_serialization", processed_bytes, planned_bytes,
+                "bytes", f"segment {record['id']}",
+            )
     stream.write(END_MARKER)
+    if observer is not None:
+        observer.set_metric("compressed_segment_count", compressed_segments)
+        observer.set_metric("compressed_bytes", compressed_total)
+        observer.phase_completed(
+            "archive_serialization", processed_bytes, planned_bytes, "bytes",
+        )
     return {
         "format": FORMAT,
         "decoder": DECODER_VERSION,
@@ -1513,7 +1718,101 @@ def encode_cold(
     return output.getvalue()
 
 
+def _is_cold2(stream: BinaryIO) -> bool:
+    """Version detection is non-destructive; COLD/1 validation is unchanged."""
+    position = stream.tell()
+    try:
+        stream.seek(0)
+        return stream.read(len(b"DUMP-COLD/2\n")) == b"DUMP-COLD/2\n"
+    finally:
+        stream.seek(position)
+
+
+class StreamReader:
+    """Selective file catalog and bounded-chunk extraction for COLD/1 and COLD/2."""
+
+    def __init__(self, stream: BinaryIO) -> None:
+        self._reader = None
+        self._decoder = None
+        if _is_cold2(stream):
+            from . import cold_codec_v2
+            self._reader = cold_codec_v2.Reader(stream)
+        else:
+            self._decoder = _Decoder(stream)
+            self._decoder.validate_structure()
+
+    def files(self) -> Iterator[tuple[str, int, str]]:
+        """Yield logical path, size and SHA-256 without reading source payloads."""
+        if self._reader is not None:
+            for path, desc in self._reader.files():
+                yield path, int(desc["size"]), str(desc["sha256"])
+            return
+        index = self._decoder.index
+        assert index is not None
+        for logical in range(index.logical_count):
+            yield (
+                index.logical_paths[logical], int(index.logical_sizes[logical]),
+                index.logical_hashes[logical].hex(),
+            )
+
+    def iter_file(self, path: str) -> Iterator[bytes]:
+        """Yield one verified logical file in chunks bounded by one segment."""
+        if self._reader is not None:
+            yield from self._reader.iter_file(path)
+            return
+        decoder = self._decoder
+        assert decoder is not None
+        index = decoder.index
+        assert index is not None
+        requested = _find_logical(decoder, path)
+        logical = requested
+        if index.logical_kinds[logical] == 3:
+            logical = index.logical_targets[logical] - 1
+        expected_size = int(index.logical_sizes[logical])
+        expected_hash = index.logical_hashes[logical]
+        digest = hashlib.sha256()
+        total = 0
+        start = index.logical_seg_starts[logical]
+        end = index.logical_seg_starts[logical + 1]
+        for segment in index.logical_segments[start:end]:
+            # A COLD/1 segment is at most 8 MiB. Materializing one decoded segment
+            # keeps the callback-based legacy decoder bounded without whole-file RAM.
+            chunks: list[bytes] = []
+            produced = _decode_segment(decoder, segment, chunks.append)
+            if produced != sum(len(chunk) for chunk in chunks):
+                _fail("Decoded segment byte accounting mismatch")
+            for chunk in chunks:
+                digest.update(chunk)
+                total = _add(total, len(chunk))
+                yield chunk
+        if total != expected_size or digest.digest() != expected_hash:
+            _fail("Logical file size or SHA-256 mismatch during streaming extraction")
+
+
+def _cold2_has_context(stream: BinaryIO) -> bool:
+    if not _is_cold2(stream):
+        return False
+    from . import cold_codec_v2
+    position = stream.tell()
+    try:
+        return "context_index" in cold_codec_v2.Reader(stream).root
+    finally:
+        stream.seek(position)
+
+
+def _cold2_context_encoding(encoding: str) -> bool:
+    if encoding == "auto":
+        return True
+    try:
+        return codecs.lookup(encoding).name == "utf-8"
+    except (LookupError, TypeError):
+        return False
+
+
 def info_cold(stream: BinaryIO) -> dict[str, object]:
+    if _is_cold2(stream):
+        from . import cold_codec_v2
+        return cold_codec_v2.info_cold2(stream)
     decoder = _Decoder(stream)
     header = decoder.parse_header()
     return {
@@ -1558,6 +1857,9 @@ def _page_cold_unbounded(stream: BinaryIO, page: int) -> dict[str, object]:
 
 
 def find_cold(stream: BinaryIO, path: str) -> dict[str, object]:
+    if _is_cold2(stream):
+        from . import cold_codec_v2
+        return cold_codec_v2.find_cold2(stream, path)
     decoder = _Decoder(stream)
     logical = _find_logical(decoder, path)
     result = _logical_view(decoder, logical)
@@ -1576,6 +1878,9 @@ def extract_with_report_cold(stream: BinaryIO, path: str) -> tuple[bytes, dict[s
 
 
 def extract_cold(stream: BinaryIO, path: str) -> bytes:
+    if _is_cold2(stream):
+        from . import cold_codec_v2
+        return cold_codec_v2.extract_cold2(stream, path)
     return _extract_with_report(_Decoder(stream), path)[0]
 
 
@@ -1586,6 +1891,10 @@ def decode_cold(stream: BinaryIO) -> dict[str, bytes]:
     entries share the immutable bytes of their verified target. No filesystem
     writes are performed. Authenticity and source fidelity remain UNVERIFIED.
     """
+    if _is_cold2(stream):
+        from . import cold_codec_v2
+        return cold_codec_v2.decode_cold2(stream)
+
     decoder = _Decoder(stream)
     index = decoder.validate_structure()
     remaining_uses = array("Q", [0]) * index.segment_count
@@ -1657,6 +1966,9 @@ def decode_cold(stream: BinaryIO) -> dict[str, bytes]:
 
 
 def verify_cold(stream: BinaryIO) -> dict[str, object]:
+    if _is_cold2(stream):
+        from . import cold_codec_v2
+        return cold_codec_v2.verify_cold2(stream)
     decoder = _Decoder(stream)
     index = decoder.validate_structure()
     referenced = bytearray(index.segment_count)
@@ -1713,6 +2025,9 @@ def verify_cold(stream: BinaryIO) -> dict[str, object]:
             verified_segments.add(segment)
     if total != expected_total or total > decoder.limits["verify_bytes"]:
         _fail("Verification byte accounting mismatch")
+    # Full verification of new L5 archives includes the semantic association
+    # of the three index directories, not only their individual payload hashes.
+    _validate_product_l5_index(decoder, index)
     return {
         "decoder": DECODER_VERSION,
         "verification_scope": "FULL",
@@ -1726,6 +2041,49 @@ def verify_cold(stream: BinaryIO) -> dict[str, object]:
         "authenticity": "UNVERIFIED",
         "source_fidelity": "UNVERIFIED",
     }
+
+
+def _validate_product_l5_index_layout(decoder: _Decoder, index: object) -> None:
+    """Reject new L5 archives missing mandatory index components."""
+    from .cold_levels import INDEX_PATH, GRAPH_PATH, CONTEXT_INDEX_PATH
+    paths = index.logical_paths
+    graph_present = GRAPH_PATH in paths
+    context_present = CONTEXT_INDEX_PATH in paths
+    newer = _version_tuple(decoder.parse_header()["decoder_min"]) >= (0, 4, 0)
+    if newer and graph_present and not context_present:
+        _fail("L5 0.4.0 archive is missing its mandatory context index")
+    if context_present and not (newer and graph_present and INDEX_PATH in paths):
+        _fail("L5 context index requires L4, graph and archive decoder_min >= 0.4.0")
+
+
+def _validate_product_l5_index(decoder: _Decoder, index: object) -> None:
+    """Validate the mandatory L5 indexed-retrieval contract in new archives.
+
+    Historical L5/L6 graph-only archives retain their old decoder minima and
+    remain readable.  A new L5 archive cannot silently use the L6 full scanner
+    when the mandatory context descriptor is absent or mismatched.
+    """
+    from .cold_levels import INDEX_PATH, GRAPH_PATH, CONTEXT_INDEX_PATH
+    _validate_product_l5_index_layout(decoder, index)
+    if CONTEXT_INDEX_PATH in index.logical_paths:
+        from .cold_search import validate_context_index
+        from .cold_structure import validate_association, validate_structure_index
+        from .cold_levels import is_cold_metadata_path
+        structure, _ = _extract_with_report(decoder, INDEX_PATH)
+        graph, _ = _extract_with_report(decoder, GRAPH_PATH)
+        descriptor, _ = _extract_with_report(decoder, CONTEXT_INDEX_PATH)
+        structure_index = validate_structure_index(json.loads(structure))
+        source_inventory = {
+            path: {"size": int(index.logical_sizes[logical]),
+                   "sha256": index.logical_hashes[logical].hex()}
+            for logical, path in enumerate(index.logical_paths)
+            if not is_cold_metadata_path(path)
+        }
+        validate_association(structure_index, source_inventory)
+        validate_context_index(
+            descriptor, structure, graph,
+            lambda path: _extract_with_report(decoder, path)[0],
+        )
 
 
 def _navigation_limit(value: object, name: str, maximum: int) -> int:
@@ -1949,6 +2307,8 @@ def _navigation_query(query: object) -> str:
 
 
 def _navigation_archive_id(decoder: _Decoder) -> str:
+    if isinstance(decoder, _Cold2DecoderAdapter):
+        return decoder.navigation_archive_id()
     cached = getattr(decoder, "_navigation_archive_id", None)
     if cached is not None:
         return str(cached)
@@ -2264,8 +2624,21 @@ def grep_cold(
     encoding: str = "auto",
     cursor: object = None,
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
+    max_postings: int = 2_000_000,
 ) -> dict[str, object]:
     """Literal case-sensitive search, first match per line, with whole-record pages."""
+    if _cold2_has_context(stream):
+        if not _cold2_context_encoding(encoding):
+            raise ValueError("COLD/2 L5/2 contextual navigation supports auto or UTF-8 only")
+        from .cold_context_v2 import grep_context2
+        return grep_context2(
+            stream, query, path=path, extensions=extensions, limit=limit,
+            max_line_chars=max_line_chars, max_output_chars=max_output_chars,
+            max_bytes=max_bytes, max_postings=max_postings, encoding=encoding,
+            cursor=cursor, output_bytes=output_bytes,
+        )
+    if max_postings != 2_000_000:
+        raise ValueError("A posting work budget requires COLD/2 L5/2 context data")
     query = _navigation_query(query)
     limit = _navigation_limit(limit, "grep result limit", NAVIGATION_LIMITS["grep_results_max"])
     max_line_chars = _navigation_limit(
@@ -2401,8 +2774,20 @@ def grep_count_cold(
     cursor: object = None,
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
     limit: int = NAVIGATION_LIMITS["page_records_default"],
+    max_postings: int = 2_000_000,
 ) -> dict[str, object]:
     """Count every non-overlapping literal occurrence without returning matching lines."""
+    if _cold2_has_context(stream):
+        if not _cold2_context_encoding(encoding):
+            raise ValueError("COLD/2 L5/2 contextual navigation supports auto or UTF-8 only")
+        from .cold_context_v2 import grep_count_context2
+        return grep_count_context2(
+            stream, query, path=path, extensions=extensions, max_bytes=max_bytes,
+            max_postings=max_postings, encoding=encoding, cursor=cursor,
+            output_bytes=output_bytes, limit=limit,
+        )
+    if max_postings != 2_000_000:
+        raise ValueError("A posting work budget requires COLD/2 L5/2 context data")
     query = _navigation_query(query)
     selected_encoding = _navigation_encoding(encoding)
     decoder = _Decoder(stream)
@@ -2494,8 +2879,20 @@ def grep_context_cold(
     cursor: object = None,
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
     limit: int = NAVIGATION_LIMITS["context_blocks_default"],
+    max_postings: int = 2_000_000,
 ) -> dict[str, object]:
     """Return merged lexical context intervals with original line numbers."""
+    if _cold2_has_context(stream):
+        if not _cold2_context_encoding(encoding):
+            raise ValueError("COLD/2 L5/2 contextual navigation supports auto or UTF-8 only")
+        from .cold_context_v2 import grep_context_blocks_context2
+        return grep_context_blocks_context2(
+            stream, query, before=before, after=after, path=path,
+            extensions=extensions, max_bytes=max_bytes, max_postings=max_postings,
+            encoding=encoding, cursor=cursor, output_bytes=output_bytes, limit=limit,
+        )
+    if max_postings != 2_000_000:
+        raise ValueError("A posting work budget requires COLD/2 L5/2 context data")
     query = _navigation_query(query)
     maximum_side = NAVIGATION_LIMITS["context_side_lines_max"]
     before = _navigation_nonnegative(before, "preceding context lines", maximum_side)
@@ -2667,8 +3064,18 @@ def extract_lines_cold(
     encoding: str = "auto",
     cursor: object = None,
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
+    max_bytes: int = NAVIGATION_LIMITS["scan_bytes_max"],
 ) -> dict[str, object]:
     """Return verified 1-based inclusive ranges as complete line records."""
+    if _cold2_has_context(stream):
+        if not _cold2_context_encoding(encoding):
+            raise ValueError("COLD/2 L5/2 contextual navigation supports auto or UTF-8 only")
+        from .cold_context_v2 import extract_lines_context2
+        return extract_lines_context2(
+            stream, path, start, end, ranges=ranges, limit=limit,
+            max_output_chars=max_output_chars, encoding=encoding,
+            cursor=cursor, output_bytes=output_bytes, max_bytes=max_bytes,
+        )
     selected_ranges = _navigation_ranges(start, end, ranges)
     limit = _navigation_limit(limit, "extract-lines limit", NAVIGATION_LIMITS["extract_lines_max"])
     if max_output_chars is not None:
@@ -3146,13 +3553,13 @@ _BATCH_KEYS = {
     "info": (),
 }
 _BATCH_OPTIONS = {
-    "grep-count": {"query", "path", "extensions", "encoding", "max_bytes"},
-    "grep-context": {"query", "before", "after", "path", "extensions", "encoding", "max_bytes"},
+    "grep-count": {"query", "path", "extensions", "encoding", "max_bytes", "max_postings"},
+    "grep-context": {"query", "before", "after", "path", "extensions", "encoding", "max_bytes", "max_postings"},
     "outline": {"path", "encoding", "max_marker_chars"},
     "tree": {"path", "depth"},
     "grep": {"query", "path", "extensions", "max_line_chars", "max_output_chars",
-             "max_bytes", "encoding"},
-    "extract-lines": {"path", "start", "end", "ranges", "max_output_chars", "encoding"},
+             "max_bytes", "max_postings", "encoding"},
+    "extract-lines": {"path", "start", "end", "ranges", "max_output_chars", "encoding", "max_bytes"},
     "pages": {"offset", "limit"},
     "page": {"page"},
     "find": {"path"},
@@ -3416,6 +3823,21 @@ def _json_output(value: object) -> bytes:
 
 def level_index_cold(stream: BinaryIO) -> dict[str, object]:
     """Read the integrity-protected internal index, if present."""
+    if _is_cold2(stream):
+        from . import cold_codec_v2
+        reader = cold_codec_v2.Reader(stream)
+        descriptor = reader.root.get("structure_index")
+        if descriptor is None:
+            return {"level": "L3", "schema": None, "files": None, "files_enumerated": False}
+        return {
+            "level": "L4", "schema": descriptor["schema"],
+            "analyzer_version": descriptor["analyzer_version"],
+            "files": None, "files_enumerated": False,
+            "file_count": descriptor["source_files"],
+            "coverage": descriptor["coverage"],
+            "completeness": descriptor["completeness"],
+            "storage": "PAGINATED_MERKLE_TREES",
+        }
     from .cold_levels import INDEX_PATH, read_index
     try:
         data = extract_cold(stream, INDEX_PATH)
@@ -3455,6 +3877,318 @@ def _l4_offset(offset: int) -> int:
     return offset
 
 
+def _cold2_reader_archive_id(reader: object) -> str:
+    digest = hashlib.sha256(b"DUMP-COLD-NAVIGATION-COLD2\x00")
+    digest.update(_cold2_metadata_json(reader.root))
+    return digest.hexdigest()
+
+
+def _cold2_public_record(record: Mapping[str, object]) -> dict[str, object]:
+    return {key: value for key, value in record.items() if not key.startswith("_")}
+
+
+def _finish_cold2_navigation(
+    result: dict[str, object],
+    sequence: Iterable[tuple[str, Mapping[str, object]]],
+    keys: tuple[str, ...],
+    *,
+    operation: str,
+    parameters: object,
+    archive_id: str,
+    cursor: object,
+    output_bytes: int | None,
+    limit: int,
+    initial_offset: int = 0,
+    total_records: int | None = None,
+) -> dict[str, object]:
+    """Paginate a lazy record stream under the legacy UTF-8 JSON contract."""
+    request_id = _navigation_request_id(operation, parameters, [archive_id])
+    result = dict(result)
+    result["navigation_version"] = NAVIGATION_VERSION
+    iterator = iter(sequence)
+    if output_bytes is None:
+        if cursor is not None:
+            _fail("Navigation cursor requires an output byte budget")
+        start = _navigation_nonnegative(initial_offset, "initial offset", UINT64_MAX)
+        for _ in range(start):
+            if next(iterator, None) is None:
+                _fail("Navigation offset is past the result set")
+        accepted: list[tuple[str, Mapping[str, object]]] = []
+        counts = {key: 0 for key in keys}
+        for key, record in iterator:
+            accepted.append((key, record))
+            counts[key] += 1
+        for key in keys:
+            result[key] = [
+                _cold2_public_record(record) for candidate, record in accepted if candidate == key
+            ]
+        returned = len(accepted)
+        result["returned"] = returned
+        result["offset"] = start
+        result["has_more"] = False
+        result["next_offset"] = None
+        result["truncated"] = False
+        result["complete"] = True
+        result["request_id"] = request_id
+        if operation == "symbols":
+            result["total"] = counts.get("matches", 0)
+            result["total_enumerated"] = True
+        elif operation == "symbol":
+            result["total_matches"] = counts.get("matches", 0)
+            result["total_enumerated"] = True
+        if operation == "symbol":
+            result["source_bytes_verified"] = sum(
+                int(record.get("_verified_bytes", 0)) for key, record in accepted if key == "matches"
+            )
+        return result
+
+    budget = _navigation_output_bytes(output_bytes)
+    assert budget is not None
+    limit = _navigation_limit(limit, "page record limit", NAVIGATION_LIMITS["page_records_max"])
+    start = _navigation_cursor(cursor, request_id) if cursor is not None else _navigation_nonnegative(
+        initial_offset, "initial offset", UINT64_MAX,
+    )
+    for _ in range(start):
+        if next(iterator, None) is None:
+            _fail("Navigation cursor is past the result set")
+    pending = next(iterator, None)
+
+    def render(
+        accepted: list[tuple[str, Mapping[str, object]]], end: int,
+        following: object,
+    ) -> tuple[dict[str, object], int]:
+        page = dict(result)
+        for key in keys:
+            page[key] = [
+                _cold2_public_record(record) for candidate, record in accepted if candidate == key
+            ]
+        returned = end - start
+        has_more = following is not None
+        omitted = total_records - end if total_records is not None else int(has_more)
+        next_cursor = _navigation_next_cursor(request_id, end) if has_more else None
+        page["returned"] = returned
+        page["limit"] = limit
+        page["offset"] = start
+        page["has_more"] = has_more
+        page["next_offset"] = end if has_more else None
+        page["truncated"] = has_more
+        page["complete"] = not has_more
+        page["truncation_reasons"] = (
+            ["result-limit" if returned >= limit else "output-bytes"] if has_more else []
+        )
+        if operation == "symbols" and total_records is not None:
+            page["total"] = total_records
+        if operation == "symbol" and total_records is not None:
+            page["total_matches"] = total_records
+        if operation == "symbol":
+            page["source_bytes_verified"] = sum(
+                int(record.get("_verified_bytes", 0)) for key, record in accepted if key == "matches"
+            )
+        page["output"] = {
+            "unit": "UTF8_JSON_BYTES_ALL_LF", "budget_bytes": budget,
+            "limit": limit, "cursor": start, "total_records": total_records,
+            "total_enumerated": total_records is not None,
+            "returned": returned, "omitted": omitted,
+            "omitted_exact": total_records is not None,
+            "next_cursor": next_cursor, "complete": not has_more,
+        }
+        rendered = _navigation_json_output(page)
+        return page, len(rendered)
+
+    accepted = []
+    end = start
+    _base, base_size = render(accepted, end, pending)
+    if base_size > budget:
+        _fail(f"Output budget {budget} cannot contain the navigation envelope ({base_size} bytes)")
+    while pending is not None:
+        key, record = pending
+        following = next(iterator, None)
+        candidate = accepted + [(key, record)]
+        page, size = render(candidate, end + 1, following)
+        if size > budget:
+            if not accepted:
+                _fail(
+                    f"Output budget {budget} cannot contain complete record {end} "
+                    f"and its envelope ({size} bytes)"
+                )
+            return render(accepted, end, pending)[0]
+        accepted = candidate
+        end += 1
+        pending = following
+        if len(accepted) >= limit or pending is None:
+            return page
+    return render(accepted, end, None)[0]
+
+
+def _cold2_structure_navigation(
+    stream: BinaryIO, path: str, *, limit: int, offset: int,
+    cursor: object, output_bytes: int | None,
+) -> dict[str, object]:
+    from . import cold_codec_v2
+    from .cold_structure_v2 import structure_file, iter_symbols
+    reader = cold_codec_v2.Reader(stream)
+    entry = structure_file(reader, path)
+    result: dict[str, object] = {
+        "operation": "structure", "path": path, "elements": [],
+        "total": int(entry["symbol_count"]), "returned": 0, "limit": limit,
+        "hierarchy": "PREORDER_DEPTH", "file": entry,
+        "completeness": "NOT_GUARANTEED",
+        "warning": "Recognized constructs only; absence does not prove absence from source.",
+        "index_association": entry["index_association"],
+        "payload_scope": "INDEX_ONLY", "source_payload_scope": "NONE",
+        "truncated": False, "complete": True,
+    }
+    return _finish_cold2_navigation(
+        result, (("elements", record) for record in iter_symbols(reader, path=path)),
+        ("elements",), operation="structure", parameters={"path": path},
+        archive_id=_cold2_reader_archive_id(reader), cursor=cursor,
+        output_bytes=output_bytes, limit=limit, initial_offset=_l4_offset(offset),
+        total_records=int(entry["symbol_count"]),
+    )
+
+
+def _cold2_symbols_navigation(
+    stream: BinaryIO, query: str, *, path: str | None,
+    kinds: Iterable[str], limit: int, offset: int,
+    cursor: object, output_bytes: int | None,
+) -> dict[str, object]:
+    from . import cold_codec_v2
+    from .cold_structure_v2 import iter_symbols
+    reader = cold_codec_v2.Reader(stream)
+    kind_tuple = tuple(kinds)
+    descriptor = reader.root["structure_index"]
+    result: dict[str, object] = {
+        "operation": "symbols", "query": query,
+        "filters": {key: value for key, value in ({"path": path, "kinds": list(kind_tuple)}).items()
+                    if value not in (None, [])},
+        "matches": [], "total": None, "total_enumerated": False,
+        "returned": 0, "limit": limit, "coverage": descriptor["coverage"],
+        "completeness": "NOT_GUARANTEED",
+        "warning": "Recognized constructs only; absence does not prove absence from source.",
+        "index_association": "PAGINATED_INDEX", "stable_references": True,
+        "payload_scope": "INDEX_ONLY", "source_payload_scope": "NONE",
+        "truncated": False, "complete": True,
+    }
+    return _finish_cold2_navigation(
+        result,
+        (("matches", record) for record in iter_symbols(
+            reader, path=path, query=query, kinds=kind_tuple,
+        )),
+        ("matches",), operation="symbols",
+        parameters={"query": query, "path": path, "kinds": list(kind_tuple)},
+        archive_id=_cold2_reader_archive_id(reader), cursor=cursor,
+        output_bytes=output_bytes, limit=limit, initial_offset=_l4_offset(offset),
+    )
+
+
+def _cold2_symbol_sequence(
+    reader: object, query: str, *, path: str | None,
+    kinds: tuple[str, ...], include_code: bool, maximum_bytes: int,
+) -> Iterator[tuple[str, Mapping[str, object]]]:
+    from .cold_structure_v2 import iter_symbols, symbol_by_id
+    selected = {kind.casefold() for kind in kinds}
+    if query.startswith("l4:"):
+        try:
+            record = symbol_by_id(reader, query)
+        except ValueError as exc:
+            if "locator not found" in str(exc):
+                matches = iter(())
+            else:
+                raise
+        else:
+            if path is not None and record["path"] != path or selected and record["kind"].casefold() not in selected:
+                matches = iter(())
+            else:
+                matches = iter((record,))
+    else:
+        matches = iter_symbols(reader, path=path, query=query, kinds=kinds, exact=True)
+    consumed = 0
+    for symbol in matches:
+        source = reader.file(symbol["path"])
+        first_byte = int(symbol["byte_start"])
+        last_byte = int(symbol["byte_end"])
+        length = last_byte - first_byte
+        boundary_bytes = int(first_byte > 0) + int(last_byte < int(source["size"]))
+        required = length + boundary_bytes
+        if required > maximum_bytes - consumed:
+            _resource_fail("Symbol source byte limit exceeded; narrow the query or path")
+        if first_byte > 0:
+            prefix = b"".join(reader.iter_range(symbol["path"], first_byte - 1, 1))
+            if prefix not in (b"\r", b"\n"):
+                _fail("L4 symbol byte range does not start at a source line")
+        raw = b"".join(reader.iter_range(symbol["path"], first_byte, length))
+        if last_byte < int(source["size"]) and (not raw or raw[-1] not in b"\r\n"):
+            _fail("L4 symbol byte range does not end at a source line")
+        consumed += required
+        try:
+            text = raw.decode("utf-8", "strict")
+        except UnicodeDecodeError as exc:
+            raise ColdArchiveError("Symbol source range is not strict UTF-8") from exc
+        lines = list(_navigation_lines(text))
+        expected_lines = int(symbol["line_end"]) - int(symbol["line_start"]) + 1
+        if len(lines) != expected_lines:
+            _fail("L4 symbol line and byte locators disagree")
+        record = dict(symbol)
+        record.update({
+            "position_verified": True, "source_sha256": source["sha256"],
+            "source_size": source["size"],
+            "index_association": "VERIFIED_AGAINST_SOURCE_PAYLOAD_RANGE",
+            "_verified_bytes": required,
+        })
+        yield "matches", record
+        if include_code:
+            for line_offset, (line, ending) in enumerate(lines):
+                yield "code", {
+                    "symbol_id": symbol["id"], "path": symbol["path"],
+                    "qualified_name": symbol["qualified_name"],
+                    "line": int(symbol["line_start"]) + line_offset,
+                    "text": line, "ending": ending,
+                }
+
+
+def _cold2_symbol_navigation(
+    stream: BinaryIO, query: str, *, path: str | None,
+    kinds: Iterable[str], include_code: bool, max_bytes: int,
+    limit: int, offset: int, cursor: object, output_bytes: int | None,
+) -> dict[str, object]:
+    from . import cold_codec_v2
+    if not isinstance(query, str) or not query or "\n" in query or "\r" in query:
+        _fail("Symbol query must be a nonempty single-line string")
+    if len(query) > NAVIGATION_LIMITS["query_chars_max"]:
+        _fail("Symbol query exceeds its character limit")
+    kind_tuple = tuple(kinds)
+    if any(not isinstance(kind, str) or not kind for kind in kind_tuple):
+        _fail("Symbol kind filters must be nonempty strings")
+    maximum_bytes = _navigation_limit(max_bytes, "symbol source byte limit", NAVIGATION_LIMITS["scan_bytes_max"])
+    reader = cold_codec_v2.Reader(stream)
+    result: dict[str, object] = {
+        "operation": "symbol", "query": query,
+        "filters": {key: value for key, value in ({"path": path, "kinds": list(kind_tuple)}).items()
+                    if value not in (None, [])},
+        "matches": [], "code": [], "total_matches": None, "total_enumerated": False,
+        "returned": 0, "limit": limit, "code_requested": include_code,
+        "code_model": "ORIGINAL_LINES_WITH_EXACT_TERMINATORS_AFTER_EACH_MATCH" if include_code else "NOT_REQUESTED",
+        "source_bytes_verified": 0, "completeness": "NOT_GUARANTEED",
+        "warning": "Exact name, qualified name or stable identifier; homonyms are separate records.",
+        "payload_scope": "SELECTIVE_SOURCE_RANGE_VERIFIED",
+        "truncated": False, "complete": True,
+    }
+    parameters = {
+        "query": query, "path": path, "kinds": list(kind_tuple),
+        "code": include_code, "max_bytes": maximum_bytes,
+    }
+    return _finish_cold2_navigation(
+        result,
+        _cold2_symbol_sequence(
+            reader, query, path=path, kinds=kind_tuple,
+            include_code=include_code, maximum_bytes=maximum_bytes,
+        ),
+        ("matches", "code"), operation="symbol", parameters=parameters,
+        archive_id=_cold2_reader_archive_id(reader), cursor=cursor,
+        output_bytes=output_bytes, limit=limit, initial_offset=_l4_offset(offset),
+    )
+
+
 def structure_cold(
     stream: BinaryIO,
     path: str,
@@ -3465,6 +4199,11 @@ def structure_cold(
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
 ) -> dict[str, object]:
     """Return a deterministic preorder hierarchy without reading source payloads."""
+    if _is_cold2(stream):
+        return _cold2_structure_navigation(
+            stream, path, limit=limit, offset=offset,
+            cursor=cursor, output_bytes=output_bytes,
+        )
     from .cold_structure import structure_symbols
     decoder, index = _l4_index_context(stream)
     entry, records = structure_symbols(index, path)
@@ -3500,6 +4239,11 @@ def symbols_cold(
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
 ) -> dict[str, object]:
     """Search L4 symbols by name, exact source path and repeatable kind filter."""
+    if _is_cold2(stream):
+        return _cold2_symbols_navigation(
+            stream, query, path=path, kinds=kinds, limit=limit, offset=offset,
+            cursor=cursor, output_bytes=output_bytes,
+        )
     from .cold_structure import SCHEMA, select_symbols
     decoder = _Decoder(stream)
     archive_id = _navigation_archive_id(decoder)
@@ -3567,6 +4311,12 @@ def symbol_cold(
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
 ) -> dict[str, object]:
     """Resolve stable symbols and verify their intervals against original bytes."""
+    if _is_cold2(stream):
+        return _cold2_symbol_navigation(
+            stream, query, path=path, kinds=kinds, include_code=include_code,
+            max_bytes=max_bytes, limit=limit, offset=offset,
+            cursor=cursor, output_bytes=output_bytes,
+        )
     from .cold_structure import file_entry, select_symbols
     if not isinstance(query, str) or not query or "\n" in query or "\r" in query:
         _fail("Symbol query must be a nonempty single-line string")
@@ -3674,8 +4424,12 @@ def _l5_graph_context(stream: BinaryIO) -> tuple[_Decoder, dict[str, object], di
             graph_raw, structure_raw, structure, inventory,
             lambda path: _extract_with_report(decoder, path),
         )
-        if decoder.parse_header().get("decoder_min") != graph.get("decoder_min"):
-            raise ValueError("Partitioned graph and archive decoder requirements differ")
+        # Archive requirements may be newer than those of the embedded graph.
+        # The decoder already validates archive_decoder_min <= DECODER_VERSION.
+        archive_decoder_min = decoder.parse_header().get("decoder_min")
+        graph_decoder_min = graph.get("decoder_min")
+        if _version_tuple(archive_decoder_min) < _version_tuple(graph_decoder_min):
+            raise ValueError("Partitioned graph requires a newer archive decoder")
     else:
         graph = read_graph(graph_raw, structure)
         validate_association(graph, structure, inventory, structure_raw)
@@ -3776,6 +4530,13 @@ def dependencies_cold(
     """Return direct outgoing or incoming typed relations for files or symbols."""
     if direction not in ("outbound", "inbound"):
         raise ValueError("Dependencies direction must be outbound or inbound")
+    if _is_cold2(stream):
+        from .cold_graph_v2 import graph_navigation_cold2
+        return graph_navigation_cold2(
+            stream, "dependencies", query, path=path, direction=direction, depth=None,
+            relations=relations, resolutions=resolutions, limit=limit, offset=offset,
+            cursor=cursor, output_bytes=output_bytes,
+        )
     from .cold_levels import GRAPH_PATH
     decoder = _Decoder(stream)
     if GRAPH_PATH not in decoder.validate_structure().logical_paths:
@@ -3807,6 +4568,13 @@ def references_cold(
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
 ) -> dict[str, object]:
     """Return direct incoming references and local unresolved evidence."""
+    if _is_cold2(stream):
+        from .cold_graph_v2 import graph_navigation_cold2
+        return graph_navigation_cold2(
+            stream, "references", query, path=path, direction="inbound", depth=None,
+            relations=relations, resolutions=resolutions, limit=limit, offset=offset,
+            cursor=cursor, output_bytes=output_bytes,
+        )
     return _graph_navigation_result(
         stream, "references", query, path=path, direction="inbound", depth=None,
         relations=relations, resolutions=resolutions, limit=limit, offset=offset,
@@ -3829,6 +4597,13 @@ def impact_cold(
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
 ) -> dict[str, object]:
     """Explore potentially affected direct and indirect components with a bound."""
+    if _is_cold2(stream):
+        from .cold_graph_v2 import graph_navigation_cold2
+        return graph_navigation_cold2(
+            stream, "impact", query, path=path, direction=direction, depth=depth,
+            relations=relations, resolutions=resolutions, limit=limit, offset=offset,
+            cursor=cursor, output_bytes=output_bytes,
+        )
     return _graph_navigation_result(
         stream, "impact", query, path=path, direction=direction, depth=depth,
         relations=relations, resolutions=resolutions, limit=limit, offset=offset,
@@ -3851,11 +4626,132 @@ def graph_cold(
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
 ) -> dict[str, object]:
     """Return a structured text subset with stable nodes, edges and frontier."""
+    if _is_cold2(stream):
+        from .cold_graph_v2 import graph_navigation_cold2
+        return graph_navigation_cold2(
+            stream, "graph", query, path=path, direction=direction, depth=depth,
+            relations=relations, resolutions=resolutions, limit=limit, offset=offset,
+            cursor=cursor, output_bytes=output_bytes,
+        )
     return _graph_navigation_result(
         stream, "graph", query, path=path, direction=direction, depth=depth,
         relations=relations, resolutions=resolutions, limit=limit, offset=offset,
         cursor=cursor, output_bytes=output_bytes,
     )
+
+
+# L5 indexed context uses a stateless, request-bound cursor over windows of
+# ranked direct source candidates. Legacy L6 keeps its v1 record-offset cursor.
+_L5_CONTEXT_CURSOR_PREFIX = "l5c2:"
+_L5_CONTEXT_MAX_CURSOR_BYTES = 2048
+
+
+def _l5_context_cursor(request_id: str, candidate_start: int, record_start: int) -> str:
+    payload = _canonical_json({
+        "version": 2, "request_id": request_id,
+        "candidate_start": candidate_start, "record_start": record_start,
+    })
+    checksum = hashlib.sha256(b"DUMP-COLD-L5-CONTEXT-CURSOR/2\x00" + payload).digest()
+    return _L5_CONTEXT_CURSOR_PREFIX + base64.urlsafe_b64encode(payload + checksum).decode("ascii").rstrip("=")
+
+
+def _read_l5_context_cursor(value: object, request_id: str, window_size: int) -> tuple[int, int]:
+    if value is None:
+        return 0, 0
+    if not isinstance(value, str) or not value.startswith(_L5_CONTEXT_CURSOR_PREFIX):
+        _fail("Invalid L5 context cursor")
+    token = value[len(_L5_CONTEXT_CURSOR_PREFIX):]
+    if len(token) > _L5_CONTEXT_MAX_CURSOR_BYTES or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        _fail("Invalid L5 context cursor encoding")
+    try:
+        encoded = base64.urlsafe_b64decode(token + "=" * ((-len(token)) % 4))
+        if len(encoded) < 33 or base64.urlsafe_b64encode(encoded).decode("ascii").rstrip("=") != token:
+            _fail("Noncanonical L5 context cursor")
+        raw, checksum = encoded[:-32], encoded[-32:]
+        if hashlib.sha256(b"DUMP-COLD-L5-CONTEXT-CURSOR/2\x00" + raw).digest() != checksum:
+            _fail("L5 context cursor checksum mismatch")
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or raw != _canonical_json(payload):
+            _fail("Noncanonical L5 context cursor payload")
+        if payload.get("version") != 2 or payload.get("request_id") != request_id:
+            _fail("L5 context cursor does not match this request and archive")
+        start, row = payload.get("candidate_start"), payload.get("record_start")
+        if (type(start) is not int or type(row) is not int or start < 0 or row < 0
+                or start > UINT64_MAX or row > UINT64_MAX or start % window_size):
+            _fail("L5 context cursor position is invalid")
+        return start, row
+    except (ValueError, TypeError, UnicodeError, OverflowError) as exc:
+        if isinstance(exc, ColdArchiveError):
+            raise
+        raise ColdArchiveError("Invalid L5 context cursor") from exc
+
+
+def _budget_l5_context_window(
+    result: dict[str, object], items: list[dict], *, request_id: str,
+    candidate_start: int, candidate_end: int, candidate_total: int,
+    record_start: int, output_bytes: int, limit: int,
+) -> dict[str, object]:
+    """Byte-exact whole-record page with continuation across candidate windows."""
+    budget = _navigation_output_bytes(output_bytes)
+    assert budget is not None
+    limit = _navigation_limit(limit, "context record limit", NAVIGATION_LIMITS["page_records_max"])
+    if record_start > len(items):
+        _fail("L5 context cursor is past the current candidate window")
+    if candidate_end < candidate_total:
+        next_window = candidate_end
+    else:
+        next_window = None
+
+    def render(end: int) -> tuple[dict[str, object], int]:
+        window_more = end < len(items)
+        pending = window_more or next_window is not None
+        next_cursor = (
+            _l5_context_cursor(request_id, candidate_start, end) if window_more
+            else _l5_context_cursor(request_id, next_window, 0)
+            if next_window is not None else None
+        )
+        page = dict(result)
+        page["items"] = items[record_start:end]
+        page["returned"] = end - record_start
+        page["next_cursor"] = next_cursor
+        page["complete"] = not pending
+        page["truncated"] = pending
+        page["truncation_reasons"] = (
+            ["result-limit" if end - record_start >= limit else "output-bytes"]
+            if window_more else ["pending-direct-candidates"] if pending else []
+        )
+        page["offset"] = record_start
+        page["has_more"] = pending
+        page["next_offset"] = end if window_more else None
+        page["output"] = {
+            "unit": "UTF8_JSON_BYTES_ALL_LF", "budget_bytes": budget, "limit": limit,
+            "cursor": record_start, "candidate_start": candidate_start,
+            "candidate_end": candidate_end, "candidate_total": candidate_total,
+            "window_records": len(items), "returned": end - record_start,
+            "window_omitted": len(items) - end, "next_cursor": next_cursor,
+            "complete": not pending,
+        }
+        return page, len(_navigation_json_output(page))
+
+    page, size = render(record_start)
+    if size > budget:
+        _fail(f"Output budget {budget} cannot contain the L5 context envelope ({size} bytes)")
+    if record_start == len(items):
+        return page
+    first, first_size = render(record_start + 1)
+    if first_size > budget:
+        _fail(f"Output budget {budget} cannot contain complete L5 context record {record_start} ({first_size} bytes)")
+    best = first
+    low, high = record_start + 2, min(len(items), record_start + limit)
+    while low <= high:
+        mid = (low + high) // 2
+        candidate, candidate_size = render(mid)
+        if candidate_size <= budget:
+            best = candidate
+            low = mid + 1
+        else:
+            high = mid - 1
+    return best
 
 
 def _task_context_cold(
@@ -3867,6 +4763,7 @@ def _task_context_cold(
     relations: tuple[str, ...],
     context_lines: int,
     max_bytes: int,
+    max_postings: int,
     limit: int,
     offset: int,
     cursor: object,
@@ -3890,8 +4787,83 @@ def _task_context_cold(
         raise ValueError("Invalid L6 relation filters")
     if any(item not in RELATION_TYPES for item in relations):
         raise ValueError("Unknown L6 relation filter")
-    maximum_bytes = _navigation_limit(max_bytes, "context source byte limit", MAX_SCAN_BYTES)
     decoder, structure, graph = _l5_graph_context(stream)
+    from .cold_levels import CONTEXT_INDEX_PATH, INDEX_PATH, GRAPH_PATH
+    archive_index = decoder.validate_structure()
+    _validate_product_l5_index_layout(decoder, archive_index)
+    indexed = CONTEXT_INDEX_PATH in archive_index.logical_paths
+    if indexed:
+        from .cold_search import validate_context_index
+        from .cold_context import (
+            build_indexed_task_context, INDEXED_CONTEXT_WINDOW_FILES,
+            MAX_INDEXED_SOURCE_BYTES, MAX_INDEXED_POSTINGS_BUDGET,
+        )
+        maximum_postings = _navigation_limit(
+            max_postings, "L5 indexed posting work budget", MAX_INDEXED_POSTINGS_BUDGET,
+        )
+        maximum_bytes = _navigation_limit(
+            max_bytes, "L5 selected-source byte limit", MAX_INDEXED_SOURCE_BYTES,
+        )
+        structure_raw, _ = _extract_with_report(decoder, INDEX_PATH)
+        graph_raw, _ = _extract_with_report(decoder, GRAPH_PATH)
+        context_raw, _ = _extract_with_report(decoder, CONTEXT_INDEX_PATH)
+        index = validate_context_index(
+            context_raw, structure_raw, graph_raw,
+            lambda path: _extract_with_report(decoder, path)[0],
+        )
+        parameters = {
+            "task": normalized_task, "direction": direction, "depth": depth,
+            "relations": sorted(set(relations)), "context_lines": context_lines,
+            "max_source_bytes": maximum_bytes, "max_postings": maximum_postings,
+            "context_index_sha256": hashlib.sha256(context_raw).hexdigest(),
+        }
+        request_id = _navigation_request_id(
+            "context-l5-indexed", parameters, [_navigation_archive_id(decoder)],
+        )
+        # Unbounded output remains supported for explicit library callers. The
+        # paginated default below avoids processing all ranked direct files.
+        if output_bytes is None:
+            if cursor is not None:
+                _fail("L5 context cursor requires an output byte budget")
+            result, items = build_indexed_task_context(
+                task=normalized_task, index=index,
+                extract=lambda path: _extract_with_report(decoder, path)[0],
+                structure=structure, graph=graph, direction=direction, depth=depth,
+                relations=relations, context_lines=context_lines, max_bytes=maximum_bytes,
+                max_postings=maximum_postings,
+            )
+            result["request_id"] = request_id
+            result["navigation_version"] = NAVIGATION_VERSION
+            return result
+        window_size = INDEXED_CONTEXT_WINDOW_FILES
+        candidate_start, record_start = _read_l5_context_cursor(cursor, request_id, window_size)
+        if cursor is not None and offset:
+            _fail("L5 context cursor and offset cannot be combined")
+        if cursor is None:
+            record_start = _l4_offset(offset)
+        result, items = build_indexed_task_context(
+            task=normalized_task, index=index,
+            extract=lambda path: _extract_with_report(decoder, path)[0],
+            structure=structure, graph=graph, direction=direction, depth=depth,
+            relations=relations, context_lines=context_lines, max_bytes=maximum_bytes,
+            window_start=candidate_start, window_size=window_size,
+            max_postings=maximum_postings,
+        )
+        total = int(result["selection"]["direct_candidates_total"])
+        end = int(result["selection"]["direct_window_end"])
+        result["request_id"] = request_id
+        result["navigation_version"] = NAVIGATION_VERSION
+        result["limit"] = limit
+        return _budget_l5_context_window(
+            result, items, request_id=request_id,
+            candidate_start=candidate_start, candidate_end=end,
+            candidate_total=total, record_start=record_start,
+            output_bytes=output_bytes, limit=limit,
+        )
+    # Only archives without the new context descriptor use the historical scanner.
+    if max_postings != 2_000_000:
+        raise ValueError("Historical L6 context does not support a postings work budget")
+    maximum_bytes = _navigation_limit(max_bytes, "L6 source byte limit", MAX_SCAN_BYTES)
     sources: dict[str, bytes] = {}
     consumed = 0
     for entry in structure["files"]:
@@ -3931,12 +4903,23 @@ def context_cold(
     relations: Iterable[str] = (),
     context_lines: int = 2,
     max_bytes: int = NAVIGATION_LIMITS["scan_bytes_default"],
+    max_postings: int = 2_000_000,
+    max_candidates: int = 32,
     limit: int = 100,
     offset: int = 0,
     cursor: object = None,
     output_bytes: int | None = NAVIGATION_LIMITS["output_bytes_default"],
 ) -> dict[str, object]:
-    """Build L6 context, or read a preliminary legacy L6 index explicitly."""
+    """Build graph-backed task context for L5 or read a historical L6 index."""
+    if _cold2_has_context(stream):
+        if offset:
+            raise ValueError("COLD/2 L5/2 context uses keyset cursors; offset must be zero")
+        from .cold_context_v2 import context_context2
+        return context_context2(
+            stream, task, direction=direction, depth=depth, relations=relations,
+            context_lines=context_lines, max_bytes=max_bytes, max_postings=max_postings,
+            max_candidates=max_candidates, limit=limit, cursor=cursor, output_bytes=output_bytes,
+        )
     from .cold_levels import GRAPH_PATH
     from .cold_structure import SCHEMA as STRUCTURE_SCHEMA
     relation_tuple = tuple(relations)
@@ -3944,10 +4927,12 @@ def context_cold(
     logical_paths = decoder.validate_structure().logical_paths
     index = level_index_cold(stream)
     if index.get("schema") == STRUCTURE_SCHEMA and GRAPH_PATH in logical_paths:
+        if max_candidates != 32:
+            raise ValueError("Historical L5/L6 context does not support a candidate budget")
         return _task_context_cold(
             stream, task, direction=direction, depth=depth, relations=relation_tuple,
-            context_lines=context_lines, max_bytes=max_bytes, limit=limit,
-            offset=offset, cursor=cursor, output_bytes=output_bytes,
+            context_lines=context_lines, max_bytes=max_bytes, max_postings=max_postings,
+            limit=limit, offset=offset, cursor=cursor, output_bytes=output_bytes,
         )
     legacy = (
         index.get("schema") == "DUMP-COLD-LEVEL-INDEX/1"
@@ -3958,6 +4943,7 @@ def context_cold(
     if (
         direction != "both" or depth != 1 or relation_tuple or context_lines != 2
         or max_bytes != NAVIGATION_LIMITS["scan_bytes_default"]
+        or max_postings != 2_000_000
         or cursor is not None or output_bytes != NAVIGATION_LIMITS["output_bytes_default"]
     ):
         raise ValueError("Legacy context does not support L6 direction, graph, budget or cursor options")
@@ -3971,6 +4957,8 @@ def _index_command(stream: BinaryIO, operation: str, *, query: str = "", path: s
     from .cold_levels import dependencies, context
     if not 1 <= limit <= 1000 or not 0 <= offset <= 50000:
         raise ValueError("Invalid COLD index pagination")
+    if _is_cold2(stream):
+        raise ValueError("Command requires L5 or L6 graph data; COLD/2 L4 has no dependency graph")
     index = level_index_cold(stream)
     if index["level"] == "L3":
         raise ValueError("Archive does not contain L4-L6 index data")
@@ -3982,6 +4970,15 @@ def _index_command(stream: BinaryIO, operation: str, *, query: str = "", path: s
 
 
 def main(argv: list[str] | None = None) -> int:
+    requested = list(sys.argv[1:] if argv is None else argv)
+    if len(requested) >= 2:
+        try:
+            with open(requested[1], "rb") as candidate:
+                if requested[0] in ("extract-to", "extract-range") and _is_cold2(candidate):
+                    from .cold_codec_v2 import main as main_v2
+                    return main_v2(requested)
+        except OSError:
+            pass  # The existing legacy CLI reports missing/invalid archives.
     parser = argparse.ArgumentParser(prog="python -m dumpit_tool.cold_codec")
     subparsers = parser.add_subparsers(dest="operation", required=True)
     names = (
@@ -4014,8 +5011,9 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--ext", "--extension", dest="extensions", action="append",
                              help="extension filter, with or without leading dot; repeatable")
             sub.add_argument("--encoding", default="auto",
-                             help="auto or a strict Python text codec, for example cp1252")
+                             help="auto or a strict Python codec; COLD/2 L5/2 accepts auto or UTF-8 only")
             sub.add_argument("--max-bytes", type=int, default=NAVIGATION_LIMITS["scan_bytes_default"])
+            sub.add_argument("--max-postings", type=int, default=2_000_000)
             sub.add_argument("--cursor")
             sub.add_argument("--output-bytes", type=int, default=NAVIGATION_LIMITS["output_bytes_default"])
             sub.add_argument("--limit", type=int, default=(
@@ -4041,6 +5039,7 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--max-output-chars", type=int, default=None,
                              help="absolute content ceiling; failure instead of partial records")
             sub.add_argument("--encoding", default="auto")
+            sub.add_argument("--max-bytes", type=int, default=NAVIGATION_LIMITS["scan_bytes_max"])
             sub.add_argument("--cursor")
             sub.add_argument("--output-bytes", type=int, default=NAVIGATION_LIMITS["output_bytes_default"])
         elif name == "tree":
@@ -4106,7 +5105,13 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--relation", dest="relations", action="append", default=[],
                              help="exact L5 relation type; repeatable")
             sub.add_argument("--context-lines", type=int, default=2)
-            sub.add_argument("--max-bytes", type=int, default=NAVIGATION_LIMITS["scan_bytes_default"])
+            sub.add_argument("--max-bytes", "--max-source-bytes", dest="max_bytes", type=int,
+                             default=NAVIGATION_LIMITS["scan_bytes_default"],
+                             help="selected source bytes in indexed L5; whole corpus in legacy L6")
+            sub.add_argument("--max-postings", type=int, default=2_000_000,
+                             help="indexed L5 posting records processed per request")
+            sub.add_argument("--max-candidates", type=int, default=32,
+                             help="overall COLD/2 L5/2 ranked candidate budget across cursors")
             sub.add_argument("--limit", type=int, default=100)
             sub.add_argument("--offset", type=int, default=0)
             sub.add_argument("--cursor")
@@ -4164,7 +5169,8 @@ def main(argv: list[str] | None = None) -> int:
                 result = context_cold(
                     stream, args.task, direction=args.direction, depth=args.depth,
                     relations=args.relations, context_lines=args.context_lines,
-                    max_bytes=args.max_bytes, limit=args.limit, offset=args.offset,
+                    max_bytes=args.max_bytes, max_postings=args.max_postings,
+                    max_candidates=args.max_candidates, limit=args.limit, offset=args.offset,
                     cursor=args.cursor, output_bytes=args.output_bytes,
                 )
             elif args.operation == "info":
@@ -4188,19 +5194,21 @@ def main(argv: list[str] | None = None) -> int:
                     stream, args.query, path=args.path, extensions=args.extensions,
                     limit=args.limit, max_line_chars=args.max_line_chars,
                     max_output_chars=args.max_output_chars, max_bytes=args.max_bytes,
-                    encoding=args.encoding, cursor=args.cursor, output_bytes=args.output_bytes,
+                    max_postings=args.max_postings, encoding=args.encoding,
+                    cursor=args.cursor, output_bytes=args.output_bytes,
                 )
             elif args.operation == "grep-count":
                 result = grep_count_cold(
                     stream, args.query, path=args.path, extensions=args.extensions,
-                    max_bytes=args.max_bytes, encoding=args.encoding, cursor=args.cursor,
+                    max_bytes=args.max_bytes, max_postings=args.max_postings,
+                    encoding=args.encoding, cursor=args.cursor,
                     output_bytes=args.output_bytes, limit=args.limit,
                 )
             elif args.operation == "grep-context":
                 result = grep_context_cold(
                     stream, args.query, before=args.before, after=args.after,
                     path=args.path, extensions=args.extensions, max_bytes=args.max_bytes,
-                    encoding=args.encoding, cursor=args.cursor,
+                    max_postings=args.max_postings, encoding=args.encoding, cursor=args.cursor,
                     output_bytes=args.output_bytes, limit=args.limit,
                 )
             elif args.operation == "extract-lines":
@@ -4208,6 +5216,7 @@ def main(argv: list[str] | None = None) -> int:
                     stream, args.path, args.start, args.end, ranges=args.ranges,
                     limit=args.limit, max_output_chars=args.max_output_chars,
                     encoding=args.encoding, cursor=args.cursor, output_bytes=args.output_bytes,
+                    max_bytes=args.max_bytes,
                 )
             elif args.operation == "tree":
                 result = tree_cold(
@@ -4238,7 +5247,9 @@ def main(argv: list[str] | None = None) -> int:
         ):
             output = _navigation_json_output(result)
         else:
-            output = _json_output(result)
+            # CLI reports may contain informative instructions with newlines;
+            # archive canonical-string restrictions do not apply to JSON output.
+            output = _navigation_json_output(result)
         sys.stdout.buffer.write(output)
         sys.stdout.buffer.flush()
         return 0

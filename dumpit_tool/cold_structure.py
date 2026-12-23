@@ -159,8 +159,9 @@ def _new_candidate(
     confidence: str,
     range_kind: str,
     details: dict | None = None,
+    enforce_symbol_limit: bool = True,
 ) -> int | None:
-    if len(candidates) >= MAX_SYMBOLS_PER_FILE:
+    if enforce_symbol_limit and len(candidates) >= MAX_SYMBOLS_PER_FILE:
         return None
     candidates.append({
         "kind": kind, "name": name, "start": start, "end": end,
@@ -171,9 +172,13 @@ def _new_candidate(
     return len(candidates) - 1
 
 
-def _python_scan(text: str, path: str) -> tuple[list[dict], list[str]]:
+def _python_scan(
+    text: str, path: str, *, enforce_symbol_limit: bool = True,
+    tree: ast.AST | None = None,
+) -> tuple[list[dict], list[str]]:
     try:
-        tree = ast.parse(text)
+        if tree is None:
+            tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError):
         return [], ["python_parse_failed"]
     starts = _line_starts(text)
@@ -186,6 +191,7 @@ def _python_scan(text: str, path: str) -> tuple[list[dict], list[str]]:
             candidates, kind="module", name=PurePosixPath(path).name,
             start=0, end=len(text), line_start=1, line_end=total_lines, parent=None,
             recognition="python_ast", evidence="structural", confidence="high", range_kind="ast_node",
+            enforce_symbol_limit=enforce_symbol_limit,
         )
 
     def add(node: ast.AST, kind: str, name: str, parent: int | None, details: dict | None = None) -> int | None:
@@ -201,6 +207,7 @@ def _python_scan(text: str, path: str) -> tuple[list[dict], list[str]]:
             line_start=line_start, line_end=line_end, parent=parent,
             recognition="python_ast", evidence="structural", confidence="high",
             range_kind="ast_node", details=details,
+            enforce_symbol_limit=enforce_symbol_limit,
         )
         if result is None:
             truncated = True
@@ -239,7 +246,8 @@ def _python_scan(text: str, path: str) -> tuple[list[dict], list[str]]:
             walk(child, parent, parent_kind)
 
     walk(tree, module, "module")
-    warnings = ["symbol_limit_exceeded"] if truncated or len(candidates) >= MAX_SYMBOLS_PER_FILE else []
+    limited = enforce_symbol_limit and (truncated or len(candidates) >= MAX_SYMBOLS_PER_FILE)
+    warnings = ["symbol_limit_exceeded"] if limited else []
     return candidates, warnings
 
 
@@ -537,25 +545,28 @@ def _symbol_identifier(symbol: Mapping[str, object], details: Mapping[str, objec
     return "l4:" + hashlib.sha256(b"DUMP-COLD-L4-SYMBOL/1\x00" + _canonical(identity)).hexdigest()
 
 
-def _finalize(path: str, candidates: list[dict]) -> list[dict]:
+def _finalize(
+    path: str, candidates: list[dict], *, disambiguate: bool = True,
+) -> list[dict]:
     # Legal repeated declarations can share every ordinary identity field, for
     # example `import os, os` or `A = 1; A = 2`. Disambiguate only those groups
     # with a source-order ordinal; all other identifiers retain their compact form.
-    identity_groups: dict[tuple, list[int]] = {}
-    for index, candidate in enumerate(candidates):
-        key = (
-            candidate["parent"], candidate["kind"], candidate["name"],
-            candidate["line_start"], candidate["line_end"], candidate["recognition"],
-            _canonical(candidate["details"]),
-        )
-        identity_groups.setdefault(key, []).append(index)
-    for indexes in identity_groups.values():
-        if len(indexes) < 2:
-            continue
-        for ordinal, index in enumerate(indexes, 1):
-            details = dict(candidates[index]["details"])
-            details["declaration_ordinal"] = ordinal
-            candidates[index]["details"] = details
+    if disambiguate:
+        identity_groups: dict[tuple, list[int]] = {}
+        for index, candidate in enumerate(candidates):
+            key = (
+                candidate["parent"], candidate["kind"], candidate["name"],
+                candidate["line_start"], candidate["line_end"], candidate["recognition"],
+                _canonical(candidate["details"]),
+            )
+            identity_groups.setdefault(key, []).append(index)
+        for indexes in identity_groups.values():
+            if len(indexes) < 2:
+                continue
+            for ordinal, index in enumerate(indexes, 1):
+                details = dict(candidates[index]["details"])
+                details["declaration_ordinal"] = ordinal
+                candidates[index]["details"] = details
 
     children: dict[int | None, list[int]] = {}
     for index, candidate in enumerate(candidates):
@@ -610,10 +621,17 @@ def source_inventory_digest(inventory: Mapping[str, Mapping[str, object]]) -> st
     return hashlib.sha256(b"DUMP-COLD-L4-SOURCE-INVENTORY/1\x00" + _canonical(rows)).hexdigest()
 
 
-def build_structure_index(files: Mapping[str, bytes]) -> bytes:
+def build_structure_index(files: Mapping[str, bytes], *, observer=None) -> bytes:
     entries: list[dict] = []
     inventory: dict[str, dict[str, object]] = {}
-    for path in sorted(files):
+    if observer is not None:
+        observer.set_metric("source_file_count", len(files))
+        observer.set_metric("source_total_bytes", sum(len(data) for data in files.values()))
+    for file_index, path in enumerate(sorted(files), 1):
+        if observer is not None:
+            observer.checkpoint()
+            if file_index % 32 == 0 or file_index == len(files):
+                observer.progress("structural_indexing", file_index, len(files), "files", path)
         data = files[path]
         suffix = PurePosixPath(path).suffix.lower()
         language = _LANGUAGES.get(suffix, "unknown")
@@ -681,6 +699,11 @@ def build_structure_index(files: Mapping[str, bytes]) -> bytes:
         "dependency_graph": "NOT_CONSTRUCTED", "files": entries,
     }
     result = _canonical(index) + b"\n"
+    if observer is not None:
+        observer.set_metric("structure_file_count", len(entries))
+        observer.set_metric("recognized_symbol_count", coverage["recognized_symbols"])
+        observer.set_metric("structure_bytes", len(result))
+        observer.checkpoint()
     if len(result) > MAX_INDEX_BYTES:
         raise ValueError("COLD L4 index exceeds bounded size; choose L3 or reduce the export scope")
     validate_structure_index(json.loads(result))

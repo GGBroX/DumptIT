@@ -9090,4 +9090,4 @@ def nfc(text: str) -> str:
 
 def casefold(text: str) -> str:
     """Return default full C+F casefold using static Unicode 15.1.0 data."""
-    return "".join(_CASEFOLD.get(ord(char), char) for char in text)
+    return text.translate(_CASEFOLD)

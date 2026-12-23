@@ -39,6 +39,7 @@ from dumpit_tool.cold_structure import (
     structure_symbols,
     validate_structure_index,
 )
+from tests.cold_source_identity import canonical_lf
 
 
 def _sources() -> dict[str, bytes]:
@@ -316,9 +317,18 @@ class ColdStructureTests(unittest.TestCase):
 
     def test_archive_generation_preserves_every_original_byte(self):
         with self.archive.open("rb") as stream:
+            cold2 = cold._is_cold2(stream)
             decoded = cold.decode_cold(stream)
-        self.assertIn(INDEX_PATH, decoded)
-        self.assertEqual(decoded.pop(INDEX_PATH), self.raw_index)
+        if cold2:
+            # L4/2 stores paginated Merkle metadata, not the legacy monolithic
+            # JSON payload. Source bytes remain independent from parser coverage.
+            self.assertNotIn(INDEX_PATH, decoded)
+            with self.archive.open("rb") as stream:
+                report = cold.verify_cold(stream)
+            self.assertEqual(report["structure"]["schema"], "DUMP-COLD-L4-STRUCTURE/2")
+        else:
+            self.assertIn(INDEX_PATH, decoded)
+            self.assertEqual(decoded.pop(INDEX_PATH), self.raw_index)
         self.assertEqual(decoded, self.sources)
         self.assertEqual(gui._read_cold_files(self.archive), self.sources)
         second = self.archive.with_name("second.cold")
@@ -447,7 +457,7 @@ class ColdStructureTests(unittest.TestCase):
                 self.assertEqual(standalone.stdout, integrated.stdout)
                 self.assertEqual(standalone.stderr, integrated.stderr)
 
-    def test_standalone_payloads_are_current_sources(self):
+    def test_standalone_payloads_are_current_canonical_sources(self):
         tree = ast.parse(DECODER_TEXT)
         assignment = next(
             node for node in tree.body
@@ -455,12 +465,15 @@ class ColdStructureTests(unittest.TestCase):
             and any(isinstance(target, ast.Name) and target.id == "_PAYLOADS" for target in node.targets)
         )
         payloads = ast.literal_eval(assignment.value)
-        self.assertEqual(len(payloads), 10)
+        self.assertEqual(len(payloads), 16)
         for relative, encoded in payloads:
             with self.subTest(relative=relative):
                 if isinstance(encoded, tuple):
                     encoded = "".join(encoded)
-                self.assertEqual(zlib.decompress(base64.b85decode(encoded)), (ROOT / relative).read_bytes())
+                self.assertEqual(
+                    zlib.decompress(base64.b85decode(encoded)),
+                    canonical_lf((ROOT / relative).read_bytes()),
+                )
 
 
 if __name__ == "__main__":

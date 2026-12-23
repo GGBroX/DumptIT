@@ -196,6 +196,7 @@ class _PartitionGraphBuilder(_GraphBuilder):
         path_partitions: Mapping[str, int],
         partition: int,
         writer: _ChunkWriter,
+        observer=None,
     ) -> None:
         super().__init__(files, structure)
         self.active_paths = active_paths
@@ -203,6 +204,7 @@ class _PartitionGraphBuilder(_GraphBuilder):
         self.path_partitions = path_partitions
         self.partition = partition
         self.writer = writer
+        self.observer = observer
         self.edges = []
         self.edge_ids = set()
 
@@ -256,7 +258,14 @@ class _PartitionGraphBuilder(_GraphBuilder):
 
     def finish_partition(self) -> list[dict]:
         coverage: list[dict] = []
-        for path in sorted(self.active_paths):
+        for file_index, path in enumerate(sorted(self.active_paths), 1):
+            if self.observer is not None:
+                self.observer.checkpoint()
+                if file_index % 32 == 0:
+                    self.observer.emit(
+                        "PHASE_PROGRESS", "dependency_graph",
+                        unit_name="files", current_item=path,
+                    )
             entry = self.entries[path]
             if "edge_limit_exceeded" in entry["warnings"]:
                 raise PartitionOperationLimit(f"Legacy truncated input cannot be partitioned: {path}")
@@ -312,6 +321,7 @@ def build_partitioned_dependency_graph(
     work_dir: Path,
     *,
     compact: bool = True,
+    observer=None,
 ) -> tuple[dict[str, object], dict]:
     """Build every node and edge into deterministic bounded persistent shards."""
     schema = SCHEMA if compact else SCHEMA_V1
@@ -355,7 +365,10 @@ def build_partitioned_dependency_graph(
     outgoing_writers = []
     incoming_writers = [None] * len(groups)
     coverage_by_partition: list[list[dict]] = []
+    completed_files = 0
     for index, group in enumerate(groups):
+        if observer is not None:
+            observer.checkpoint()
         if compact:
             writer = CompactOutgoingWriter(
                 payloads, work_dir, index, node_numbers, MAX_CHUNK_EDGES, MAX_CHUNK_BYTES,
@@ -366,12 +379,20 @@ def build_partitioned_dependency_graph(
         paths = [entry["path"] for entry in group]
         builder = _PartitionGraphBuilder(
             files, structure, paths, node_partitions, path_partitions, index, writer,
+            observer=observer,
         )
         coverage_by_partition.append(builder.finish_partition())
         writer.finish()
+        completed_files += len(group)
+        if observer is not None:
+            observer.progress(
+                "dependency_graph", completed_files, len(files), "files", group[-1]["path"],
+            )
 
     expected_incoming = [0] * len(groups)
     for batch_start in range(0, len(groups), REVERSE_BATCH_PARTITIONS):
+        if observer is not None:
+            observer.checkpoint()
         batch_end = min(len(groups), batch_start + REVERSE_BATCH_PARTITIONS)
         writers = {}
         for index in range(batch_start, batch_end):
@@ -386,12 +407,18 @@ def build_partitioned_dependency_graph(
             incoming_writers[index] = writer
         for source_partition, outgoing in enumerate(outgoing_writers):
             for source_chunk, chunk in enumerate(outgoing.chunks):
+                if observer is not None:
+                    observer.checkpoint()
                 payload = payloads[chunk["path"]]
                 assert isinstance(payload, Payload)
                 if compact:
                     raw = read_payload_bytes(payload, MAX_CHUNK_BYTES)
+                    if observer is not None:
+                        observer.add_metric("graph_temp_bytes_read", len(raw))
                     references = iter_outgoing_references(raw, node_ids)
-                    for reference in references:
+                    for reference_index, reference in enumerate(references, 1):
+                        if observer is not None and reference_index % 4096 == 0:
+                            observer.checkpoint()
                         target = reference["target"]
                         if target is None:
                             continue
@@ -539,6 +566,21 @@ def build_partitioned_dependency_graph(
     if len(raw_manifest) > MAX_MANIFEST_BYTES:
         raise PartitionOperationLimit(f"Partition manifest exceeds {MAX_MANIFEST_BYTES} bytes")
     payloads[GRAPH_PATH] = raw_manifest
+    if observer is not None:
+        coverage = manifest["coverage"]
+        observer.set_metric("graph_node_count", coverage["nodes"])
+        observer.set_metric("graph_relation_count", coverage["relations"])
+        observer.set_metric("graph_partition_count", coverage["partitions"])
+        observer.set_metric("graph_outgoing_chunk_count", coverage["outgoing_chunks"])
+        observer.set_metric("graph_incoming_chunk_count", coverage["incoming_chunks"])
+        observer.set_metric("graph_chunk_count", coverage["outgoing_chunks"] + coverage["incoming_chunks"])
+        observer.set_metric("graph_chunk_bytes", sum(
+            int(value.size) for value in payloads.values() if isinstance(value, Payload)
+        ))
+        observer.set_metric("graph_temp_bytes_written", sum(
+            int(value.size) for value in payloads.values() if isinstance(value, Payload)
+        ))
+        observer.checkpoint()
     return payloads, manifest
 
 
@@ -546,9 +588,13 @@ def build_dependency_graph_archive(
     files: Mapping[str, bytes],
     structure_raw: bytes,
     work_dir: Path,
+    *,
+    observer=None,
 ) -> tuple[dict[str, object], str, dict]:
     """Build compact partitioned storage for every L5/L6 archive."""
-    payloads, manifest = build_partitioned_dependency_graph(files, structure_raw, work_dir)
+    payloads, manifest = build_partitioned_dependency_graph(
+        files, structure_raw, work_dir, observer=observer,
+    )
     return payloads, PARTITIONED_DECODER_MIN, {
         "mode": "PARTITIONED",
         "coverage": manifest["coverage"],
@@ -639,6 +685,8 @@ class PartitionedGraph(dict):
         self._descriptors: OrderedDict[int, dict] = OrderedDict()
         self._adjacency: OrderedDict[tuple, dict[str, list[dict]]] = OrderedDict()
         self.scanned_edges = 0
+        self.graph_chunks_read = 0
+        self.graph_bytes_read = 0
 
     def _cached(self, cache: OrderedDict, key, loader: Callable[[], object]) -> object:
         if key in cache:
@@ -733,6 +781,8 @@ class PartitionedGraph(dict):
             or _sha(raw) != record.get("sha256")
         ):
             raise ValueError("Graph chunk digest or size mismatch")
+        self.graph_chunks_read += 1
+        self.graph_bytes_read += len(raw)
         edges: list[dict] = []
         seen: set[str] = set()
         for line in raw.splitlines(keepends=True):

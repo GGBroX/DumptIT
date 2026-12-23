@@ -1,4 +1,4 @@
-"""Deterministic L6 task-oriented context assembly over original COLD payloads.
+"""Deterministic task-oriented context assembly over original COLD payloads.
 
 Task matching is heuristic. L4 and L5 metadata provide partial evidence, while
 original byte slices verify excerpts only. No archived code is executed and no
@@ -27,6 +27,10 @@ ANALYZER_VERSION = "1.0.0"
 MAX_TASK_CHARS = 4096
 MAX_TASK_TERMS = 128
 MAX_SCAN_BYTES = 64 * 1024 * 1024
+MAX_INDEXED_SOURCE_BYTES = 512 * 1024 * 1024
+INDEXED_CONTEXT_WINDOW_FILES = 32
+DEFAULT_INDEXED_POSTINGS_BUDGET = 2_000_000
+MAX_INDEXED_POSTINGS_BUDGET = 50_000_000
 MAX_CONTEXT_LINES = 16
 MAX_DIRECT_FILES = 256
 MAX_GRAPH_SEEDS = 32
@@ -481,7 +485,10 @@ class _ContextBuilder:
         for path in direct:
             info = self.info[path]
             if info["text_error"] is not None:
-                self._omit("source_not_text", path=path, detail=str(info["text_error"]))
+                self._omit(
+                    "source_read_budget" if info["text_error"] == "source_read_budget" else "source_not_text",
+                    path=path, detail=str(info["text_error"]),
+                )
                 continue
             for target in self.explicit_targets:
                 if str(target["path"]) != path:
@@ -530,7 +537,10 @@ class _ContextBuilder:
             path = str(node["path"])
             info = self.info[path]
             if info["text_error"] is not None:
-                self._omit("source_not_text", path=path, detail=str(info["text_error"]))
+                self._omit(
+                    "source_read_budget" if info["text_error"] == "source_read_budget" else "source_not_text",
+                    path=path, detail=str(info["text_error"]),
+                )
                 continue
             score, reasons, relation_ids = self._node_score(node)
             seed_ids = set(node.get("seed_ids", []))
@@ -917,4 +927,377 @@ def build_task_context(
         task=task, sources=sources, structure=structure, graph=graph,
         direction=direction, depth=depth, relations=tuple(relations),
         context_lines=context_lines, max_bytes=max_bytes,
+    ).build()
+
+
+# New L5 selection: lexical postings are processed before any source extraction.
+# The historical L6 _ContextBuilder remains unchanged for existing archives.
+class _IndexedContextBuilder(_ContextBuilder):
+    """L5 task context assembled from a validated, precomputed inverted index."""
+
+    MAX_LINE_CANDIDATES = 4096
+
+    def __init__(self, *, task: str, index, extract, structure: dict, graph: dict,
+                 direction: str, depth: int, relations: tuple[str, ...],
+                 context_lines: int, max_bytes: int,
+                 window_start: int | None = None,
+                 window_size: int = INDEXED_CONTEXT_WINDOW_FILES,
+                 max_postings: int = DEFAULT_INDEXED_POSTINGS_BUDGET) -> None:
+        from .cold_search import tokenize
+        self.task = normalize_task(task)
+        from . import cold_unicode_15_1 as unicode_profile
+        requested_path = unicode_profile.casefold(self.task.replace("\\", "/"))
+        exact_paths = {
+            str(entry["path"]) for entry in index.entries
+            if unicode_profile.casefold(str(entry["path"])) == requested_path
+        }
+        # A unique basename is also a useful explicit file request; if more
+        # than one file has that basename, retain all matching files.
+        self.exact_path_matches = exact_paths or {
+            str(entry["path"]) for entry in index.entries
+            if unicode_profile.casefold(PurePosixPath(str(entry["path"])).name) == requested_path
+        }
+        terms = set(task_terms(self.task)) | set(tokenize(self.task))
+        if len(terms) > MAX_TASK_TERMS:
+            raise ValueError(f"L5 task exceeds {MAX_TASK_TERMS} distinct searchable terms")
+        self.terms = tuple(sorted(terms))
+        self.term_set = set(self.terms)
+        if direction not in {"outbound", "inbound", "both"}:
+            raise ValueError("L5 context direction must be outbound, inbound or both")
+        if type(depth) is not int or not 0 <= depth <= MAX_EXPLORATION_DEPTH:
+            raise ValueError(f"L5 context depth must be an integer in 0..{MAX_EXPLORATION_DEPTH}")
+        if type(context_lines) is not int or not 0 <= context_lines <= MAX_CONTEXT_LINES:
+            raise ValueError(f"L5 context lines must be an integer in 0..{MAX_CONTEXT_LINES}")
+        if type(max_bytes) is not int or not 1 <= max_bytes <= MAX_INDEXED_SOURCE_BYTES:
+            raise ValueError(f"L5 selected-source byte limit must be in 1..{MAX_INDEXED_SOURCE_BYTES}")
+        if window_start is not None and (type(window_start) is not int or window_start < 0):
+            raise ValueError("Invalid L5 context candidate window")
+        if type(window_size) is not int or not 1 <= window_size <= MAX_DIRECT_FILES:
+            raise ValueError("Invalid L5 context candidate window size")
+        if type(max_postings) is not int or not 1 <= max_postings <= MAX_INDEXED_POSTINGS_BUDGET:
+            raise ValueError("Invalid L5 context postings work budget")
+        self.max_postings = max_postings
+        self.window_start = window_start
+        self.window_size = window_size
+        self.direct_candidate_total = 0
+        self.direct_window_end = 0
+        if len(relations) > 32 or any(item not in RELATION_TYPES for item in relations):
+            raise ValueError("Unknown L5 context relation filter")
+        self.direction = direction
+        self.depth = depth
+        self.relations = tuple(sorted(set(relations)))
+        self.context_lines = context_lines
+        self.max_bytes = max_bytes
+        self.index = index
+        self.extract = extract
+        self.structure = structure
+        self.graph = graph
+        self.entries = {entry["path"]: entry for entry in structure["files"]}
+        self.symbols = {
+            symbol["id"]: symbol
+            for entry in structure["files"] for symbol in entry["symbols"]
+        }
+        self.sources: dict[str, bytes] = {}
+        self.source_bytes_extracted = 0
+        self.source_files_extracted = 0
+        self.source_files_budget_skipped = 0
+        self.index_postings_seen = 0
+        self.info: dict[str, dict[str, object]] = {}
+        self.omissions: list[dict[str, object]] = []
+        self.seed_scores: dict[str, int] = {}
+        self.explicit_targets: list[dict] = []
+        if re.fullmatch(r"(?:l4:|l5f:)[0-9a-f]{64}", self.task):
+            self.explicit_targets = _resolve_graph_targets(graph, structure, self.task)
+
+    def _work_postings(self, term: str):
+        # Bound actual posting iteration, including the second localization pass.
+        for posting in self.index.iter_postings(term):
+            if self.index_postings_seen >= self.max_postings:
+                raise ValueError(
+                    "L5 indexed postings work budget exceeded; narrow the task or increase max-postings"
+                )
+            self.index_postings_seen += 1
+            yield posting
+
+    def _scan(self) -> None:
+        # Only L4 metadata and inverted posting lists are read here.
+        from .cold_search import tokenize
+        from . import cold_unicode_15_1 as unicode_profile
+        file_hits: dict[int, list[set[str]]] = {}
+        term_rarity: dict[str, int] = {}
+        count = len(self.index.entries)
+        if not self.explicit_targets and not self.exact_path_matches:
+            for term in self.terms:
+                source_files: set[int] = set()
+                for field, fid, _locator in self._work_postings(term):
+                    groups = file_hits.setdefault(fid, [set(), set(), set()])
+                    groups[field].add(term)
+                    if field == 2:
+                        source_files.add(fid)
+                df = max(1, len(source_files))
+                rarity = 1 + max(1, count).bit_length() - df.bit_length()
+                term_rarity[term] = max(1, min(16, rarity))
+        self._file_hits = file_hits
+        self._term_rarity = term_rarity
+        self._path_to_id = {entry["path"]: fid for fid, entry in enumerate(self.index.entries)}
+        folded_task = unicode_profile.casefold(self.task)
+        for fid, entry in enumerate(self.index.entries):
+            path = str(entry["path"])
+            groups = file_hits.get(fid, [set(), set(), set()])
+            exact_path = folded_task in {
+                unicode_profile.casefold(path), unicode_profile.casefold(PurePosixPath(path).name)
+            }
+            path_score = (64 if exact_path else 0) + 10 * len(groups[0])
+            best_symbol = 0
+            # Symbol metadata is L4-only; no original source is read.
+            if groups[1]:
+                for symbol in entry["symbols"]:
+                    if symbol["kind"] == "module":
+                        continue
+                    matched = self.term_set & (
+                        set(tokenize(str(symbol["name"])))
+                        | set(tokenize(str(symbol["qualified_name"])))
+                    )
+                    exact = folded_task in {
+                        unicode_profile.casefold(str(symbol["name"])),
+                        unicode_profile.casefold(str(symbol["qualified_name"]))
+                    }
+                    if matched or exact:
+                        best_symbol = max(best_symbol, 8 * len(matched) + (48 if exact else 0))
+            lexical_score = sum(term_rarity.get(term, 1) for term in groups[2])
+            self.info[path] = {
+                "entry": entry, "data": None, "lines": None, "text_error": None,
+                "path_matches": sorted(groups[0]), "exact_path": exact_path,
+                "path_score": path_score, "symbol_matches": [],
+                "lexical_matches": [], "score": path_score + best_symbol + lexical_score,
+            }
+
+    def _direct_files(self) -> list[str]:
+        from .cold_search import tokenize
+        from . import cold_unicode_15_1 as unicode_profile
+        if self.window_start is None:
+            # Unbounded library calls cannot silently discard the tail of a
+            # large ranked set; paged clients must use indexed cursors.
+            if self.explicit_targets:
+                ranked = sorted({str(target["path"]) for target in self.explicit_targets})
+            elif self.exact_path_matches:
+                ranked = sorted(self.exact_path_matches)
+            else:
+                ranked = sorted(
+                    (path for path, info in self.info.items() if int(info["score"]) > 0),
+                    key=lambda path: (-int(self.info[path]["score"]), path),
+                )
+            if len(ranked) > MAX_DIRECT_FILES:
+                raise ValueError("Unbounded L5 context exceeds candidate processing limit; use output-bytes and cursor")
+            direct = ranked
+            self.direct_candidate_total = len(direct)
+            self.direct_window_end = len(direct)
+        else:
+            # The entire ranked set stays addressable across cursor windows.
+            # MAX_DIRECT_FILES is a processing window, never a corpus cutoff.
+            if self.explicit_targets:
+                ranked = sorted({str(target["path"]) for target in self.explicit_targets})
+            elif self.exact_path_matches:
+                ranked = sorted(self.exact_path_matches)
+            else:
+                ranked = sorted(
+                    (path for path, info in self.info.items() if int(info["score"]) > 0),
+                    key=lambda path: (-int(self.info[path]["score"]), path),
+                )
+            self.direct_candidate_total = len(ranked)
+            if self.window_start > len(ranked) or (not ranked and self.window_start != 0):
+                raise ValueError("L5 context candidate cursor is beyond the result set")
+            self.direct_window_end = min(len(ranked), self.window_start + self.window_size)
+            direct = ranked[self.window_start:self.direct_window_end]
+        selected = set(direct)
+        line_terms: dict[str, dict[int, set[str]]] = {path: {} for path in direct}
+        omitted: dict[str, int] = {}
+        if not self.explicit_targets and not self.exact_path_matches and selected:
+            # Second index pass is restricted to the highest-ranked direct files;
+            # no source decompression and no corpus-sized line map is required.
+            for term in self.terms:
+                for field, fid, locator in self._work_postings(term):
+                    if field != 2:
+                        continue
+                    path = str(self.index.entries[fid]["path"])
+                    if path not in selected:
+                        continue
+                    per_line = line_terms[path]
+                    if locator not in per_line and len(per_line) >= self.MAX_LINE_CANDIDATES:
+                        omitted[path] = omitted.get(path, 0) + 1
+                        continue
+                    per_line.setdefault(locator, set()).add(term)
+        folded_task = unicode_profile.casefold(self.task)
+        for path in direct:
+            entry = self.info[path]["entry"]
+            matches = []
+            for symbol in entry["symbols"]:
+                if symbol["kind"] == "module":
+                    continue
+                matched = self.term_set & (
+                    set(tokenize(str(symbol["name"])))
+                    | set(tokenize(str(symbol["qualified_name"])))
+                )
+                exact = folded_task in {
+                    unicode_profile.casefold(str(symbol["name"])),
+                    unicode_profile.casefold(str(symbol["qualified_name"]))
+                }
+                if matched or exact:
+                    matches.append({
+                        "symbol": symbol,
+                        "score": 8 * len(matched) + (48 if exact else 0),
+                        "matched_terms": sorted(matched), "exact": exact, "phrase": False,
+                    })
+            matches.sort(key=lambda item: (
+                -item["score"], int(item["symbol"]["line_start"]),
+                int(item["symbol"]["line_end"]), str(item["symbol"]["id"]),
+            ))
+            if len(matches) > MAX_SYMBOL_MATCHES_PER_FILE:
+                self._omit("symbol_match_limit", path=path,
+                           count=len(matches) - MAX_SYMBOL_MATCHES_PER_FILE)
+            self.info[path]["symbol_matches"] = matches[:MAX_SYMBOL_MATCHES_PER_FILE]
+            lexical = [
+                {"line": line, "score": sum(self._term_rarity.get(t, 1) for t in terms),
+                 "matched_terms": sorted(terms), "phrase": False}
+                for line, terms in line_terms[path].items()
+            ]
+            lexical.sort(key=lambda item: (-int(item["score"]), int(item["line"])))
+            if omitted.get(path):
+                self._omit("lexical_candidate_window", path=path, count=omitted[path])
+            if len(lexical) > MAX_LEXICAL_MATCHES_PER_FILE:
+                self._omit("lexical_match_limit", path=path,
+                           count=len(lexical) - MAX_LEXICAL_MATCHES_PER_FILE)
+            self.info[path]["lexical_matches"] = lexical[:MAX_LEXICAL_MATCHES_PER_FILE]
+        return direct
+
+    def _load_selected(self, path: str) -> None:
+        if path in self.sources or self.info[path]["text_error"] is not None:
+            return
+        fid = self._path_to_id[path]
+        status = self.index.statuses[fid]
+        if status != 0:
+            self.info[path]["text_error"] = (
+                "non_utf8_source" if status == 1 else "binary_control_characters"
+            )
+            return
+        entry = self.entries[path]
+        size = int(entry["size"])
+        if self.source_bytes_extracted + size > self.max_bytes:
+            self.info[path]["text_error"] = "source_read_budget"
+            self.source_files_budget_skipped += 1
+            return
+        data = self.extract(path)
+        if type(data) is not bytes or len(data) != size or _sha(data) != entry["sha256"]:
+            raise ValueError(f"L5 indexed source integrity mismatch: {path}")
+        try:
+            lines = _physical_lines(data)
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"L5 indexed text status contradicts original source: {path}") from exc
+        if len(lines) != self.index.line_counts[fid]:
+            raise ValueError(f"L5 line count contradicts original source: {path}")
+        ranges = self.index.iter_line_ranges(fid)
+        for line in lines:
+            actual = next(ranges, None)
+            if actual != (line["number"], line["start"], line["content_end"], line["end"]):
+                raise ValueError(f"L5 line map contradicts original source: {path}")
+        if next(ranges, None) is not None:
+            raise ValueError(f"L5 line map exceeds original source: {path}")
+        self.sources[path] = data
+        self.source_bytes_extracted += len(data)
+        self.source_files_extracted += 1
+        self.info[path]["data"] = data
+        self.info[path]["lines"] = lines
+
+    def _intervals(self, direct: list[str], nodes: Mapping[str, dict],
+                   relations: Mapping[str, dict]) -> dict[str, list[dict]]:
+        # Direct matches take priority over graph expansion for source reads.
+        paths = list(dict.fromkeys([
+            *direct,
+            *(str(node["path"]) for node in sorted(nodes.values(), key=lambda node: (
+                int(node["depth"]), str(node["path"]), str(node["id"]),
+            )) if int(node["depth"]) > 0),
+        ]))
+        for path in paths:
+            self._load_selected(path)
+        return super()._intervals(direct, nodes, relations)
+
+    def build(self) -> tuple[dict, list[dict]]:
+        from .cold_levels import CONTEXT_RESULT_SCHEMA
+        result, items = super().build()
+        statuses = self.index.statuses
+        paths = [entry["path"] for entry in self.index.entries]
+        non_text = [path for path, status in zip(paths, statuses) if status != 0]
+        result.update({
+            "schema": CONTEXT_RESULT_SCHEMA,
+            "level": "L5",
+            "implementation": "PRECOMPUTED_INDEX_SELECTIVE_RETRIEVAL",
+            "priority_model": "EXPLICIT_PATH_SYMBOL_SOURCE_GRAPH",
+        })
+        result["selection"].update({
+            "source_bytes_scanned": self.source_bytes_extracted,
+            "source_bytes_extracted": self.source_bytes_extracted,
+            "non_text_files": non_text[:MAX_FRONTIER_IDS],
+            "non_text_file_total": len(non_text),
+            "index_postings_seen": self.index_postings_seen,
+            "source_files_extracted": self.source_files_extracted,
+        })
+        result["evidence"]["lexical_index_coverage"] = self.index.descriptor["coverage"]
+        result["evidence"]["index_association"] = "VERIFIED_L4_L5_CONTEXT_AND_SOURCE_DIGEST"
+        # Page completeness is independent of indexing and graph-analysis coverage.
+        descriptor_coverage = dict(self.index.descriptor["coverage"])
+        pending_direct = self.direct_candidate_total - self.direct_window_end
+        result["selection"].update({
+            "direct_candidates_total": self.direct_candidate_total,
+            "direct_candidates_returned_in_window": len(result["selection"]["direct_file_paths"]),
+            "direct_candidates_pending": pending_direct,
+            "direct_window_start": self.window_start or 0,
+            "direct_window_end": self.direct_window_end,
+        })
+        result["coverage"] = {
+            "source_inventory_coverage": "COMPLETE_VERIFIED_INVENTORY",
+            "lexical_index_coverage": descriptor_coverage,
+            "structural_index_coverage": self.structure["coverage"],
+            "graph_coverage": self.graph["coverage"],
+            "graph_partial": bool(self.graph["partial"]),
+            "graph_truncated": bool(self.graph["truncated"]),
+            "query_exploration_coverage": "PENDING_DIRECT_CANDIDATES" if pending_direct else "WINDOW_PROCESSED",
+            "semantic_completeness": "NOT_GUARANTEED",
+            "source_read_budget_exhausted": bool(self.source_files_budget_skipped),
+            "graph_frontier_pending": int(result["selection"]["frontier_total"]),
+        }
+        if pending_direct:
+            result["warnings"].append("Additional indexed direct candidates are available through the context cursor.")
+        if self.source_files_budget_skipped:
+            result["warnings"].append("Some selected source files were not read due to the source-read budget.")
+        result["resources"] = {
+            "source_read_budget_bytes": self.max_bytes,
+            "postings_work_budget": self.max_postings,
+            "source_files_extracted": self.source_files_extracted,
+            "source_bytes_extracted": self.source_bytes_extracted,
+            "source_files_budget_skipped": self.source_files_budget_skipped,
+            "index_postings_seen": self.index_postings_seen,
+            "index_chunks_read": self.index.index_chunks_read,
+            "index_bytes_read": self.index.index_bytes_read,
+            "index_chunk_cache_hits": self.index.index_cache_hits,
+            "graph_chunks_read": getattr(self.graph, "graph_chunks_read", None),
+            "graph_bytes_read": getattr(self.graph, "graph_bytes_read", None),
+            "graph_edges_scanned": getattr(self.graph, "scanned_edges", None),
+        }
+        return result, items
+
+
+def build_indexed_task_context(*, task: str, index, extract, structure: dict,
+                               graph: dict, direction: str = "both", depth: int = 1,
+                               relations: Iterable[str] = (), context_lines: int = 2,
+                               max_bytes: int = MAX_SCAN_BYTES,
+                               window_start: int | None = None,
+                               window_size: int = INDEXED_CONTEXT_WINDOW_FILES,
+                               max_postings: int = DEFAULT_INDEXED_POSTINGS_BUDGET) -> tuple[dict, list[dict]]:
+    """Assemble L5 context without preloading the original source inventory."""
+    return _IndexedContextBuilder(
+        task=task, index=index, extract=extract, structure=structure, graph=graph,
+        direction=direction, depth=depth, relations=tuple(relations),
+        context_lines=context_lines, max_bytes=max_bytes,
+        window_start=window_start, window_size=window_size,
+        max_postings=max_postings,
     ).build()

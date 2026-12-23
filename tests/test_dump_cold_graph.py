@@ -42,6 +42,8 @@ from dumpit_tool.cold_graph import (
     read_graph,
     validate_graph,
 )
+from tests.cold_legacy_fixtures import write_legacy_l5_fixture
+from tests.cold_source_identity import canonical_lf
 
 
 def _sources() -> dict[str, bytes]:
@@ -116,7 +118,7 @@ class ColdGraphTests(unittest.TestCase):
         cls.temporary = tempfile.TemporaryDirectory()
         base = Path(cls.temporary.name)
         cls.archive = base / "graph.cold"
-        gui._write_cold_dump_atomic(cls.archive, cls.sources, cold_level="L5")
+        write_legacy_l5_fixture(cls.archive, cls.sources)
         cls.decoder = base / "DumpIt_COLD_L6_decoder.txt"
         cls.decoder.write_text(DECODER_TEXT, encoding="utf-8", newline="\n")
 
@@ -474,11 +476,11 @@ class ColdGraphTests(unittest.TestCase):
                 if path != "binary.py"
             }
             first_utf8 = base / "first-utf8.cold"
-            gui._write_cold_dump_atomic(first_utf8, utf8_sources, cold_level="L5")
+            write_legacy_l5_fixture(first_utf8, utf8_sources)
             changed_sources = dict(utf8_sources)
             changed_sources["pkg/other.py"] = b"def changed():\n    pass\n"
             second = base / "second.cold"
-            gui._write_cold_dump_atomic(second, changed_sources, cold_level="L5")
+            write_legacy_l5_fixture(second, changed_sources)
             diff = gui.load_dump_diff(first_utf8, second)
             self.assertEqual(diff.modified, ["pkg/other.py"])
             self.assertNotIn(INDEX_PATH, diff.modified + diff.added + diff.removed)
@@ -505,7 +507,7 @@ class ColdGraphTests(unittest.TestCase):
                 self.assertEqual(standalone.stdout, integrated.stdout)
                 self.assertEqual(standalone.stderr, integrated.stderr)
 
-    def test_standalone_payloads_are_current_sources(self):
+    def test_standalone_payloads_are_current_canonical_sources(self):
         tree = ast.parse(DECODER_TEXT)
         assignment = next(
             node for node in tree.body
@@ -513,14 +515,14 @@ class ColdGraphTests(unittest.TestCase):
             and any(isinstance(target, ast.Name) and target.id == "_PAYLOADS" for target in node.targets)
         )
         payloads = ast.literal_eval(assignment.value)
-        self.assertEqual(len(payloads), 10)
+        self.assertEqual(len(payloads), 16)
         for relative, encoded in payloads:
             with self.subTest(relative=relative):
                 if isinstance(encoded, tuple):
                     encoded = "".join(encoded)
                 self.assertEqual(
                     zlib.decompress(base64.b85decode(encoded)),
-                    (ROOT / relative).read_bytes(),
+                    canonical_lf((ROOT / relative).read_bytes()),
                 )
 
 

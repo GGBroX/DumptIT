@@ -18,6 +18,7 @@ import zlib
 
 import dumpit_tool.cold_codec as cold
 from dumpit_tool.cold_decoder_text import DECODER_TEXT
+from tests.cold_source_identity import canonical_lf
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -52,7 +53,7 @@ class ColdNavigationTests(unittest.TestCase):
         archive = cold.encode_cold({"a.txt": b"alpha\n"})
         header = cold.info_cold(_stream(archive))["header"]
         self.assertEqual(cold.FORMAT, "DUMP-COLD/1")
-        self.assertEqual(cold.DECODER_VERSION, "0.3.0")
+        self.assertEqual(cold.DECODER_VERSION, "0.4.0")
         self.assertEqual(header["decoder_min"], "0.1.0")
         self.assertEqual(set(header["limits"]), cold.DECLARED_LIMIT_KEYS)
         self.assertTrue(cold.DECLARED_LIMIT_KEYS.isdisjoint(cold.NAVIGATION_LIMITS))
@@ -337,7 +338,7 @@ class ColdNavigationTests(unittest.TestCase):
             self.assertEqual(failed.returncode, 2)
             self.assertEqual(failed.stdout, b"")
 
-    def test_standalone_bundle_contains_current_sources(self):
+    def test_standalone_bundle_contains_current_canonical_sources(self):
         usage = DECODER_TEXT.split("import base64", 1)[0]
         for command in (
             "info", "pages", "page", "find", "extract", "verify", "grep", "extract-lines", "tree",
@@ -356,15 +357,40 @@ class ColdNavigationTests(unittest.TestCase):
             "dumpit_tool/cold_payloads.py", "dumpit_tool/cold_unicode_15_1.py",
             "dumpit_tool/cold_compact.py",
             "dumpit_tool/cold_levels.py", "dumpit_tool/cold_structure.py",
+            "dumpit_tool/cold_structure_stream.py",
+            "dumpit_tool/cold_structure_v2.py", "dumpit_tool/cold_codec_v2.py",
             "dumpit_tool/cold_graph.py", "dumpit_tool/cold_partitions.py",
-            "dumpit_tool/cold_context.py",
+            "dumpit_tool/cold_graph_v2.py", "dumpit_tool/cold_context_v2.py",
+            "dumpit_tool/cold_context.py", "dumpit_tool/cold_search.py",
         })
         for relative, encoded in payloads:
             with self.subTest(relative=relative):
                 if isinstance(encoded, tuple):
                     encoded = "".join(encoded)
                 payload = zlib.decompress(base64.b85decode(encoded))
-                self.assertEqual(payload, (ROOT / relative).read_bytes())
+                self.assertEqual(payload, canonical_lf((ROOT / relative).read_bytes()))
+
+    def test_standalone_payload_identity_accepts_crlf_checkout(self):
+        tree = ast.parse(DECODER_TEXT)
+        assignment = next(
+            node for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "_PAYLOADS" for target in node.targets)
+        )
+        payloads = ast.literal_eval(assignment.value)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for relative, encoded in payloads:
+                with self.subTest(relative=relative):
+                    if isinstance(encoded, tuple):
+                        encoded = "".join(encoded)
+                    payload = zlib.decompress(base64.b85decode(encoded))
+                    source = canonical_lf((ROOT / relative).read_bytes())
+                    target = root / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(source.replace(b"\n", b"\r\n"))
+                    self.assertEqual(payload, canonical_lf(target.read_bytes()))
+                    self.assertEqual(target.read_bytes(), source.replace(b"\n", b"\r\n"))
 
     def test_standalone_and_integrated_cli_are_equivalent(self):
         archive = cold.encode_cold({

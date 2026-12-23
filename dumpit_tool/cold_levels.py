@@ -1,9 +1,8 @@
 """Deterministic, optional COLD source indexes. No execution of archived code.
 
-L4: deterministic hierarchical structural symbols. L5: separate deterministic
-dependency graph with conservative resolution and bounded graph navigation.
-L6: deterministic task-oriented context assembly over the L4/L5 payloads.
-Preliminary legacy L6 readers remain for existing archives. Unresolved/dynamic
+L4: deterministic hierarchical structural symbols. L5: dependency graph
+and task-oriented context assembly over verified L4/L5 payloads. Legacy L6
+readers remain for existing archives. Unresolved/dynamic
 references are never proof of context completeness. Indexes do not replace
 original source files.
 """
@@ -19,7 +18,13 @@ from typing import Mapping
 INDEX_PATH = ".dumpit-cold/level-index.json"
 GRAPH_PATH = ".dumpit-cold/dependency-graph.json"
 GRAPH_PREFIX = ".dumpit-cold/graph/"
-LEVELS = ("L3", "L4", "L5", "L6")
+# Reserved now; populated by the indexed retrieval builder in phase B.
+CONTEXT_INDEX_PATH = ".dumpit-cold/context-index.json"
+CONTEXT_PREFIX = ".dumpit-cold/context/"
+CONTEXT_INDEX_SCHEMA = "DUMP-COLD-L5-CONTEXT-INDEX/1"
+CONTEXT_RESULT_SCHEMA = "DUMP-COLD-L5-CONTEXT-RESULT/1"
+LEVELS = ("L3", "L4", "L5")
+LEGACY_LEVELS = ("L6",)
 DEFAULT_LEVEL = "L5"
 MAX_INDEX_BYTES = 64 * 1024 * 1024
 MAX_INDEXED_SOURCE_BYTES = 64 * 1024 * 1024
@@ -33,7 +38,14 @@ MAX_TOKENS_PER_FILE = 4096
 
 def is_cold_metadata_path(path: str) -> bool:
     """Identify internal payloads that are not original project sources."""
-    return path in {INDEX_PATH, GRAPH_PATH, GRAPH_PREFIX.rstrip("/")} or path.startswith(GRAPH_PREFIX)
+    return (
+        path in {
+            INDEX_PATH, GRAPH_PATH, GRAPH_PREFIX.rstrip("/"),
+            CONTEXT_INDEX_PATH, CONTEXT_PREFIX.rstrip("/"),
+        }
+        or path.startswith(GRAPH_PREFIX)
+        or path.startswith(CONTEXT_PREFIX)
+    )
 
 
 def _terms(value: str) -> set[str]:
@@ -47,9 +59,10 @@ _JS_IMPORT = re.compile(r"(?:\b(?:import|export)\b[^\n]*?\bfrom\s*|\bimport\s*\(
 _RUST_MOD = re.compile(r"^\s*(?:pub\s+)?(?:mod|use)\s+([A-Za-z_][A-Za-z_0-9:]*)")
 
 
-def normalize_level(level: str) -> str:
+def normalize_level(level: str, *, allow_legacy: bool = False) -> str:
+    """Normalize export levels; legacy L6 is explicitly opt-in for old fixtures."""
     value = str(level).strip().upper()
-    if value not in LEVELS:
+    if value not in LEVELS and not (allow_legacy and value in LEGACY_LEVELS):
         raise ValueError(f"Unsupported COLD level: {level!r}")
     return value
 
@@ -130,8 +143,11 @@ def _resolve(dep: str, path: str, paths: set[str], kind: str) -> str | None:
     return None
 
 
-def build_index(files: Mapping[str, bytes], level: str) -> bytes:
-    level = normalize_level(level)
+def build_index(
+    files: Mapping[str, bytes], level: str, *, allow_legacy: bool = False, observer=None,
+) -> bytes:
+    # The legacy option is for constructing historical fixtures, never new exports.
+    level = normalize_level(level, allow_legacy=allow_legacy)
     if level == "L3":
         raise ValueError("L3 does not require an index")
     for path in files:
@@ -139,11 +155,11 @@ def build_index(files: Mapping[str, bytes], level: str) -> bytes:
             raise ValueError(f"Reserved COLD path already exists: {path}")
     if level == "L4":
         from .cold_structure import build_structure_index
-        return build_structure_index(files)
+        return build_structure_index(files, observer=observer)
     if level == "L5":
         from .cold_structure import build_structure_index
         from .cold_graph import build_dependency_graph
-        structure_raw = build_structure_index(files)
+        structure_raw = build_structure_index(files, observer=observer)
         return build_dependency_graph(files, structure_raw)
     paths = set(files)
     entries: list[dict] = []
@@ -200,7 +216,7 @@ def read_index(raw: bytes) -> dict:
     if isinstance(obj, dict) and obj.get("schema") == "DUMP-COLD-L4-STRUCTURE/1":
         from .cold_structure import validate_structure_index
         return validate_structure_index(obj)
-    if not isinstance(obj, dict) or obj.get("schema") != "DUMP-COLD-LEVEL-INDEX/1" or obj.get("level") not in LEVELS[1:]:
+    if not isinstance(obj, dict) or obj.get("schema") != "DUMP-COLD-LEVEL-INDEX/1" or obj.get("level") not in LEVELS[1:] + LEGACY_LEVELS:
         raise ValueError("Invalid COLD level index")
     entries = obj.get("files")
     if not isinstance(entries, list) or len(entries) != obj.get("source_files"):

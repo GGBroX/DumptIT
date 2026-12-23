@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-from typing import Optional, Set, Callable
+from typing import Optional, Set, Callable, Mapping
 from dataclasses import dataclass
 
 import os
@@ -18,6 +18,8 @@ import html as html_lib
 import tempfile
 import webbrowser
 import shutil
+import uuid
+import threading
 import subprocess
 import shlex
 import re
@@ -72,16 +74,18 @@ LEGACY_EXPORT_COMPRESSION_VALUES = EXPORT_COMPRESSION_VALUES + (EXPORT_COMPRESSI
 COLD_LEVEL_OPTIONS = (
     "L3 — Selective Navigation & Token Budget",
     "L4 — Structural Indexing",
-    "L5 — Dependency Graph",
-    "L6 — Task-Oriented Context Retrieval",
+    "L5 — Indexed Code Intelligence & Context Retrieval",
 )
 DEFAULT_COLD_LEVEL = "L5"
 
 
 def normalize_cold_level(value: str) -> str:
     from dumpit_tool.cold_levels import normalize_level
-    level = normalize_level(str(value or DEFAULT_COLD_LEVEL).split()[0])
-    return level if level in {option.split()[0] for option in COLD_LEVEL_OPTIONS} else DEFAULT_COLD_LEVEL
+    requested = str(value or DEFAULT_COLD_LEVEL).split()[0].upper()
+    # Profiles saved before consolidation remain usable, without exporting L6.
+    if requested == "L6":
+        return "L5"
+    return normalize_level(requested)
 
 DEFAULT_EXPORT_COMPRESSION = EXPORT_COMPRESSION_NONE
 DEFAULT_ZIP_LEVEL = "6"
@@ -91,6 +95,7 @@ _DUMP_COMPRESSION_SUFFIXES = (".zip", ".xz", ".cold")
 
 from dumpit_tool.readable_codec import MAGIC as DUMP_READABLE_MAGIC, encode_readable, decode_readable
 from dumpit_tool.cold_codec import MAGIC as DUMP_COLD_MAGIC, decode_cold, write_cold
+from dumpit_tool import export_runtime as xrt
 
 
 def normalize_export_compression(value: str, *, strict: bool = False) -> str:
@@ -191,99 +196,214 @@ def read_dump_text(path: Path) -> str:
         raise ValueError(f"Invalid or corrupted ZIP dump: {path}") from exc
 
 
-def _write_zip_dump_atomic(out_path: Path, content: str, level: int) -> None:
+def _commit_atomic_output(temporary: Path, out_path: Path, observer: xrt.ExportObserver) -> None:
+    """Checkpoint before commit; never raise a cancellation after os.replace."""
+    observer.checkpoint()
+    with observer.measure("publish_ns"):
+        os.replace(temporary, out_path)
+    observer.emit(
+        "PHASE_COMPLETED", "publication",
+        completed_units=1, total_units=1, unit_name="state",
+    )
+
+
+def _write_zip_dump_atomic(
+    out_path: Path, content: str, level: int, *, observer: xrt.ExportObserver | None = None,
+) -> None:
     """Publish a single-member ZIP only after successful completion."""
+    observer = observer or xrt.ExportObserver()
     ensure_parent_dir(out_path)
+    payload = content.encode("utf-8")
+    observer.phase_started("archive_serialization", total_units=len(payload), unit_name="bytes")
     tmp_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb", prefix=f".{out_path.name}.", suffix=".tmp",
-            dir=out_path.parent, delete=False,
-        ) as temp_file:
-            tmp_path = Path(temp_file.name)
-            with zipfile.ZipFile(
-                temp_file, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=level,
-            ) as archive:
-                archive.writestr(out_path.with_suffix("").name, content.encode("utf-8"))
-        os.replace(tmp_path, out_path)
+        with observer.measure("archive_serialization_ns"):
+            with tempfile.NamedTemporaryFile(
+                mode="wb", prefix=f".{out_path.name}.", suffix=".tmp",
+                dir=out_path.parent, delete=False,
+            ) as temp_file:
+                tmp_path = Path(temp_file.name)
+                with zipfile.ZipFile(
+                    temp_file, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=level,
+                ) as archive:
+                    archive.writestr(out_path.with_suffix("").name, payload)
+        observer.phase_completed(
+            "archive_serialization", len(payload), len(payload), "bytes",
+        )
+        observer.phase_started("publication", total_units=1, unit_name="state")
+        _commit_atomic_output(tmp_path, out_path, observer)
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
 
 
-def _write_readable_dump_atomic(out_path: Path, payload: bytes) -> None:
+def _write_readable_dump_atomic(
+    out_path: Path, payload: bytes, *, observer: xrt.ExportObserver | None = None,
+) -> None:
     """Publish validated Readable/1 bytes atomically, without text-mode conversion."""
+    observer = observer or xrt.ExportObserver()
     ensure_parent_dir(out_path)
+    observer.phase_started("archive_serialization", total_units=len(payload), unit_name="bytes")
     temporary: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(mode="wb", dir=out_path.parent,
-                                         prefix=f".{out_path.name}.", suffix=".tmp",
-                                         delete=False) as handle:
-            temporary = Path(handle.name)
-            handle.write(payload)
-        os.replace(temporary, out_path)
+        with observer.measure("archive_serialization_ns"):
+            with tempfile.NamedTemporaryFile(mode="wb", dir=out_path.parent,
+                                             prefix=f".{out_path.name}.", suffix=".tmp",
+                                             delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(payload)
+        observer.phase_completed(
+            "archive_serialization", len(payload), len(payload), "bytes",
+        )
+        observer.phase_started("publication", total_units=1, unit_name="state")
+        _commit_atomic_output(temporary, out_path, observer)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
 
 
-def _write_cold_dump_atomic(out_path: Path, files: dict[str, bytes], *, cold_level: str | None = None) -> None:
-    """Publish a deterministic COLD/1 archive only after a complete write."""
+def _write_text_dump_atomic(
+    out_path: Path, content: str, *, observer: xrt.ExportObserver | None = None,
+) -> None:
+    """Publish UTF-8 text with platform-newline behavior unchanged."""
+    observer = observer or xrt.ExportObserver()
+    ensure_parent_dir(out_path)
+    observer.phase_started("archive_serialization", total_units=len(content), unit_name="characters")
+    temporary: Path | None = None
+    try:
+        with observer.measure("archive_serialization_ns"):
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline=None,
+                                             dir=out_path.parent,
+                                             prefix=f".{out_path.name}.", suffix=".tmp",
+                                             delete=False) as handle:
+                temporary = Path(handle.name)
+                handle.write(content)
+        observer.phase_completed(
+            "archive_serialization", len(content), len(content), "characters",
+        )
+        observer.phase_started("publication", total_units=1, unit_name="state")
+        _commit_atomic_output(temporary, out_path, observer)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def cold_decoder_sidecar_path(out_path: Path) -> Path:
+    """Return the universal standalone decoder associated with a COLD export."""
+    return out_path.with_name(f"{out_path.name}.decoder.txt")
+
+
+def _write_cold_dump_atomic(
+    out_path: Path, files: dict[str, object], *, cold_level: str | None = None,
+    observer: xrt.ExportObserver | None = None,
+) -> None:
+    """Publish legacy COLD/1 or COLD/2 L3/L4/L5 atomically."""
+    observer = observer or xrt.ExportObserver()
+    observer.checkpoint()
+    observer.set_metric("source_file_count", len(files))
+    observer.set_metric("source_total_bytes", sum(
+        len(data) if isinstance(data, bytes) else data.stat().st_size
+        if isinstance(data, Path) else data.size for data in files.values()
+    ))
     ensure_parent_dir(out_path)
     temporary: Path | None = None
+    structure_spool = None
     graph_spool = None
+    context_spool = None
     try:
         with tempfile.NamedTemporaryFile(mode="wb", dir=out_path.parent,
                                          prefix=f".{out_path.name}.", suffix=".tmp",
                                          delete=False) as handle:
             temporary = Path(handle.name)
-            if cold_level is not None:
-                from dumpit_tool.cold_levels import INDEX_PATH, build_index, is_cold_metadata_path
-                level = normalize_cold_level(cold_level)
-                for path in files:
-                    if is_cold_metadata_path(path):
-                        raise ValueError(f"Reserved COLD path conflicts with project source: {path}")
-                archive_files: dict[str, object] = dict(files)
-                decoder_min = "0.1.0"
-                graph_mode = None
-                if level in ("L5", "L6"):
-                    from dumpit_tool.cold_partitions import build_dependency_graph_archive
-                    graph_spool = tempfile.TemporaryDirectory(prefix="dumpit-cold-graph-")
-                    structure_raw = build_index(files, "L4")
-                    graph_payloads, decoder_min, graph_info = build_dependency_graph_archive(
-                        files, structure_raw, Path(graph_spool.name),
+            archive_files: dict[str, object] = dict(files)
+            level = normalize_cold_level(cold_level) if cold_level is not None else None
+            instructions = b""
+            if level is not None:
+                from dumpit_tool.cold_levels import is_cold_metadata_path
+                for index, source_path in enumerate(files, 1):
+                    observer.checkpoint()
+                    if is_cold_metadata_path(source_path):
+                        raise ValueError(
+                            f"Reserved COLD path conflicts with project source: {source_path}"
+                        )
+                    if index % 256 == 0:
+                        observer.progress("source_discovery", index, len(files), "files", source_path)
+
+                if level in {"L4", "L5"}:
+                    from dumpit_tool.cold_structure_v2 import build_structure_spool
+                    with observer.measure("l4_structural_index_ns"):
+                        structure_spool = build_structure_spool(files, observer=observer)
+                if level == "L5":
+                    from dumpit_tool.cold_graph_v2 import build_graph_spool
+                    with observer.measure("l5_dependency_graph_ns"):
+                        graph_spool = build_graph_spool(
+                            files, structure_spool, observer=observer,
+                        )
+                    from dumpit_tool.cold_context_v2 import build_context_spool
+                    with observer.measure("l5_context_index_ns"):
+                        context_spool = build_context_spool(
+                            files, structure_spool, graph_spool, observer=observer,
+                        )
+                    posting_count, distinct_terms = context_spool._connection.execute(
+                        "SELECT COUNT(*), COUNT(DISTINCT term) FROM postings"
+                    ).fetchone()
+                    observer.set_metric("posting_count", int(posting_count))
+                    observer.set_metric("distinct_term_count", int(distinct_terms))
+                    relation_count = graph_spool._connection.execute(
+                        "SELECT COUNT(*) FROM edges"
+                    ).fetchone()[0]
+                    observer.set_metric("dependency_relation_count", int(relation_count))
+
+                note = (
+                    "Precomputed L5 context index supports indexed retrieval, "
+                    "dependency expansion, source integrity, bounded budgets and continuation. "
+                    "Original sources remain authoritative."
+                    if level == "L5" else
+                    "Structural index is partial; original payloads are authoritative."
+                    if level == "L4" else
+                    "Streaming source storage and selective navigation."
+                )
+                instructions = f"DUMP-COLD/2 | {level} | {note}\n".encode("utf-8")
+
+            with observer.measure("archive_serialization_ns"):
+                if level is None:
+                    write_report = write_cold(
+                        archive_files, handle, method="zlib", observer=observer,
                     )
-                    graph_mode = graph_info["mode"]
-                    archive_files[INDEX_PATH] = structure_raw
-                    archive_files.update(graph_payloads)
-                elif level != "L3":
-                    archive_files[INDEX_PATH] = build_index(files, level)
-                if level == "L6":
-                    note = "Task context is heuristic; original payloads and static evidence are authoritative."
                 else:
-                    note = (
-                        "Static dependency evidence is partial; original payloads are authoritative."
-                        if level == "L5" else "Structural index is partial; original payloads are authoritative."
-                        if level == "L4" else "Static context indexes are advisory."
+                    from dumpit_tool.cold_codec_v2 import write_cold2
+                    write_report = write_cold2(
+                        archive_files, handle, method="zlib", level=level,
+                        instructions=instructions, observer=observer,
+                        structure=structure_spool, graph=graph_spool, context=context_spool,
                     )
-                if graph_mode == "PARTITIONED":
-                    note += " Compact partitioned L5 storage preserves every constructed edge and requires decoder 0.3.0; version 1 partitions remain readable."
-                write_cold(archive_files, handle, method="zlib", decoder_min=decoder_min,
-                           instructions=f"DUMP-COLD/1 | {level} | {note}\n".encode("utf-8"))
-            else:
-                write_cold(files, handle, method="zlib")
-        os.replace(temporary, out_path)
+            observer.set_metric("archive_bytes", write_report["archive_bytes"])
+            observer.set_metric("archive_segment_count", write_report["segments"])
+        observer.phase_started("publication", total_units=1, unit_name="state")
+        if level is not None:
+            # The universal sidecar remains compatible with the previous archive
+            # if cancellation or I/O failure prevents the subsequent archive commit.
+            export_cold_decoder_bundle(
+                cold_decoder_sidecar_path(out_path), cold_level=level,
+            )
+        _commit_atomic_output(temporary, out_path, observer)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+        if context_spool is not None:
+            context_spool.close()
         if graph_spool is not None:
-            graph_spool.cleanup()
+            graph_spool.close()
+        if structure_spool is not None:
+            structure_spool.close()
 
 
-def export_cold_decoder_bundle(out_path: Path) -> None:
-    """Export a self-contained, executable Python decoder as a plain TXT file."""
+def export_cold_decoder_bundle(out_path: Path, *, cold_level: str | None = None) -> None:
+    """Export the universal COLD/1 and COLD/2 L3/L4/L5 standalone decoder."""
     from dumpit_tool.cold_decoder_text import DECODER_TEXT
 
+    if cold_level is not None:
+        normalize_cold_level(cold_level)
     ensure_parent_dir(out_path)
     temporary: Path | None = None
     try:
@@ -322,7 +442,8 @@ def _read_cold_files(path: Path) -> dict[str, bytes] | None:
     if suffix not in ("", ".cold"):
         return None
     with path.open("rb") as stream:
-        if stream.read(len(DUMP_COLD_MAGIC)) != DUMP_COLD_MAGIC:
+        prefix = stream.read(len(DUMP_COLD_MAGIC))
+        if prefix not in (DUMP_COLD_MAGIC, b"DUMP-COLD/2\n"):
             if suffix == ".cold":
                 raise ValueError(f"Invalid or corrupted COLD dump: {path}")
             return None
@@ -330,6 +451,71 @@ def _read_cold_files(path: Path) -> dict[str, bytes] | None:
         from dumpit_tool.cold_levels import is_cold_metadata_path
         decoded = decode_cold(stream)
         return {path: data for path, data in decoded.items() if not is_cold_metadata_path(path)}
+
+
+COLD_STREAM_RESIDENT_BYTES = 8 * 1024 * 1024
+COLD_STREAM_COPY_BYTES = 1024 * 1024
+
+
+def _open_verified_cold_stream(path: Path) -> tuple | None:
+    """Fully verify COLD, then return its stream and selective chunk reader."""
+    suffix = _dump_envelope_suffix(path)
+    if suffix not in ("", ".cold"):
+        return None
+    stream = path.open("rb")
+    try:
+        prefix = stream.read(len(DUMP_COLD_MAGIC))
+        if prefix not in (DUMP_COLD_MAGIC, b"DUMP-COLD/2\n"):
+            if suffix == ".cold":
+                raise ValueError(f"Invalid or corrupted COLD dump: {path}")
+            stream.close()
+            return None
+        from dumpit_tool.cold_codec import StreamReader, verify_cold
+        stream.seek(0)
+        verify_cold(stream)
+        stream.seek(0)
+        return stream, StreamReader(stream)
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _materialize_cold_payload(
+    reader: object, path: str, expected_size: int, expected_sha256: str,
+    output: object | None = None,
+) -> bytes | None:
+    """Copy one verified payload to bytes or a binary stream with identity checks."""
+    digest = hashlib.sha256()
+    size = 0
+    parts: list[bytes] = []
+    for chunk in reader.iter_file(path):
+        digest.update(chunk)
+        size += len(chunk)
+        if output is None:
+            parts.append(chunk)
+        else:
+            output.write(chunk)
+    if size != expected_size or digest.hexdigest() != expected_sha256:
+        raise ValueError(f"COLD payload identity mismatch during streaming copy: {path}")
+    return b"".join(parts) if output is None else None
+
+
+def _validate_spooled_utf8(path: Path, source_path: str) -> None:
+    """Validate strict UTF-8 incrementally without resident file content."""
+    import codecs
+    decoder = codecs.getincrementaldecoder("utf-8")("strict")
+    try:
+        with path.open("rb") as stream:
+            while True:
+                chunk = stream.read(COLD_STREAM_COPY_BYTES)
+                if not chunk:
+                    break
+                decoder.decode(chunk, final=False)
+            decoder.decode(b"", final=True)
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"COLD Diff supports strict UTF-8 file payloads only: {source_path}"
+        ) from exc
 
 
 def normalize_export_format(value: str, *, strict: bool = False) -> str:
@@ -3183,10 +3369,25 @@ def matches_any(rel_path_posix: str, name: str, patterns: list[str]) -> bool:
     return False
 
 
-def collect_files(root: Path, exclude_dirs: set[str], patterns: list[str], skip_binary: bool, exclude_files: Optional[Set[str]] = None) -> list[Path]:
+def collect_files(
+    root: Path,
+    exclude_dirs: set[str],
+    patterns: list[str],
+    skip_binary: bool,
+    exclude_files: Optional[Set[str]] = None,
+    *,
+    observer: xrt.ExportObserver | None = None,
+) -> list[Path]:
     files: list[Path] = []
     exclude_files = exclude_files or set()
+    observer = observer or xrt.ExportObserver()
+    visited = 0
     for p in root.rglob("*"):
+        visited += 1
+        if visited % 256 == 0:
+            observer.progress("source_discovery", visited, None, "entries", str(p))
+        else:
+            observer.checkpoint()
         if p.is_dir():
             continue
 
@@ -3206,6 +3407,7 @@ def collect_files(root: Path, exclude_dirs: set[str], patterns: list[str], skip_
 
         files.append(p)
 
+    observer.checkpoint()
     files.sort(key=lambda x: str(x).lower())
     return files
 
@@ -3277,9 +3479,11 @@ def resolve_export_output_path(
 ) -> Path:
     raw_output_file = normalize_ui_path(raw_output_file or "")
     base_path = Path(raw_output_file).resolve() if raw_output_file else build_default_output(root, False)
+    previous_cold_output = _dump_envelope_suffix(base_path) == ".cold"
     base_path = _without_compression_suffix(base_path)
-    if compression == EXPORT_COMPRESSION_COLD:
-        # Avoid accumulating level suffixes when reusing an existing output filename.
+    if compression == EXPORT_COMPRESSION_COLD or previous_cold_output:
+        # Strip the previous COLD level even when switching to ZIP/plain output.
+        # Otherwise a reused *_LLM_L5.txt.cold name acquires a second _LLM.
         stem = base_path.stem
         match = COLD_TIMESTAMP_LEVEL_RE.match(stem) or COLD_LEVEL_TIMESTAMP_RE.match(stem)
         if match:
@@ -3359,11 +3563,15 @@ def build_output_exclude_files(out_path: Path, add_timestamp: bool) -> set[str]:
         for envelope in ("", ".zip", ".xz", ".cold")
     )
     exclude_files = {canon_path(out_path)} | {canon_path(path) for path in variants}
+    for path in variants:
+        if _dump_envelope_suffix(path) == ".cold":
+            exclude_files.add(canon_path(cold_decoder_sidecar_path(path)))
     if add_timestamp:
         for candidate_base in variants:
-            exclude_files.update(
-                canon_path(path) for path in collect_timestamped_output_files(candidate_base)
-            )
+            for path in collect_timestamped_output_files(candidate_base):
+                exclude_files.add(canon_path(path))
+                if _dump_envelope_suffix(path) == ".cold":
+                    exclude_files.add(canon_path(cold_decoder_sidecar_path(path)))
     return exclude_files
 
 
@@ -3406,6 +3614,12 @@ def cleanup_old_timestamped_outputs(out_path: Path, keep_old_count: int) -> tupl
             deleted += 1
         except OSError:
             failed += 1
+            continue
+        if _dump_envelope_suffix(path) == ".cold":
+            try:
+                cold_decoder_sidecar_path(path).unlink(missing_ok=True)
+            except OSError:
+                failed += 1
     return deleted, failed
 
 
@@ -3456,16 +3670,27 @@ def collect_export_entries(
     skip_binary: bool,
     header_full_path: bool,
     exclude_files: Optional[Set[str]] = None,
+    *,
+    observer: xrt.ExportObserver | None = None,
 ) -> tuple[list[ExportFileEntry], int]:
-    files = collect_files(root, exclude_dirs, patterns, skip_binary, exclude_files=exclude_files)
+    observer = observer or xrt.ExportObserver()
+    observer.phase_started("source_discovery", unit_name="entries")
+    files = collect_files(
+        root, exclude_dirs, patterns, skip_binary, exclude_files=exclude_files,
+        observer=observer,
+    )
+    observer.phase_completed("source_discovery", len(files), len(files), "files")
+    observer.phase_started("source_loading", len(files), "files")
     entries: list[ExportFileEntry] = []
     skipped = 0
 
-    for p in files:
+    for index, p in enumerate(files, 1):
+        observer.checkpoint()
         try:
             text = read_text_safely(p)
         except Exception:
             skipped += 1
+            observer.progress("source_loading", index, len(files), "files", str(p))
             continue
 
         rel_path = rel_posix(root, p)
@@ -3485,7 +3710,12 @@ def collect_export_entries(
                 content_sha256=content_sha256,
             )
         )
+        if index % 32 == 0 or index == len(files):
+            observer.progress("source_loading", index, len(files), "files", rel_path)
 
+    observer.set_metric("source_file_count", len(files))
+    observer.set_metric("source_text_bytes", sum(entry.byte_count for entry in entries))
+    observer.phase_completed("source_loading", len(files), len(files), "files")
     return entries, skipped
 
 
@@ -3660,7 +3890,23 @@ def export_to_file(
     zip_level: int = int(DEFAULT_ZIP_LEVEL),
     cold_keep_extension: bool = False,
     cold_level: str | None = None,
+    *,
+    progress_callback: Callable[[xrt.ExportProgressEvent], None] | None = None,
+    cancel_token: threading.Event | None = None,
+    performance_metrics: xrt.ExportMetrics | None = None,
+    observer: xrt.ExportObserver | None = None,
 ) -> tuple[int, int]:
+    if observer is not None and any(
+        value is not None for value in (progress_callback, cancel_token, performance_metrics)
+    ):
+        raise ValueError("Pass either observer or individual progress controls, not both")
+    if observer is None:
+        observer = xrt.ExportObserver(
+            callback=progress_callback,
+            cancel_token=cancel_token,
+            metrics=performance_metrics,
+        )
+    observer.checkpoint()
     compression = normalize_export_compression(compression, strict=True)
     level = normalize_zip_level(zip_level, strict=compression == EXPORT_COMPRESSION_ZIP)
     expected_suffix = {
@@ -3678,23 +3924,47 @@ def export_to_file(
     else:
         exclude_files = set(exclude_files)
         exclude_files.add(canon_path(out_path))
+    if compression == EXPORT_COMPRESSION_COLD:
+        exclude_files.add(canon_path(cold_decoder_sidecar_path(out_path)))
     if compression in (EXPORT_COMPRESSION_DUMP, EXPORT_COMPRESSION_COLD):
-        # Read original bytes: legacy read_text_safely() may replace encoding
-        # errors or normalize text, which violates byte-identical round-trip.
-        paths = collect_files(root, exclude_dirs, patterns, skip_binary,
-                              exclude_files=exclude_files)
-        content_by_path: dict[str, bytes] = {}
-        for path in paths:
-            rel_path = rel_posix(root, path)
-            content_by_path[rel_path] = path.read_bytes()
+        # Original bytes preserve encoding and byte-identical round-trip.
+        observer.phase_started("source_discovery", unit_name="entries")
+        paths = collect_files(
+            root, exclude_dirs, patterns, skip_binary,
+            exclude_files=exclude_files, observer=observer,
+        )
+        observer.phase_completed("source_discovery", len(paths), len(paths), "files")
+        observer.phase_started("source_loading", len(paths), "files")
+        # Every COLD/2 level reuses the same captured file identities. Readable/1
+        # retains its established resident encoding path.
+        stream_cold = compression == EXPORT_COMPRESSION_COLD
+        content_by_path: dict[str, object] = {}
+        with observer.measure("source_read_ns"):
+            for index, path in enumerate(paths, 1):
+                observer.checkpoint()
+                rel_path = rel_posix(root, path)
+                if stream_cold:
+                    from dumpit_tool.cold_payloads import FilePayload
+                    content_by_path[rel_path] = FilePayload(path, observer=observer)
+                else:
+                    content_by_path[rel_path] = path.read_bytes()
+                if index % 32 == 0 or index == len(paths):
+                    observer.progress("source_loading", index, len(paths), "files", rel_path)
+        observer.set_metric("source_file_count", len(content_by_path))
+        observer.set_metric("source_total_bytes", sum(
+            len(data) if isinstance(data, bytes) else data.stat().st_size
+            if isinstance(data, Path) else data.size
+            for data in content_by_path.values()
+        ))
+        observer.phase_completed("source_loading", len(paths), len(paths), "files")
         if compression == EXPORT_COMPRESSION_COLD:
-            if cold_level is None:
-                _write_cold_dump_atomic(out_path, content_by_path)
-            else:
-                _write_cold_dump_atomic(out_path, content_by_path, cold_level=cold_level)
+            _write_cold_dump_atomic(
+                out_path, content_by_path, cold_level=cold_level, observer=observer,
+            )
         else:
-            encoded = encode_readable(content_by_path)  # strict UTF-8 and safe paths
-            _write_readable_dump_atomic(out_path, encoded)
+            with observer.measure("readable_encoding_ns"):
+                encoded = encode_readable(content_by_path)
+            _write_readable_dump_atomic(out_path, encoded, observer=observer)
         return len(content_by_path), 0
 
     entries, skipped = collect_export_entries(
@@ -3704,30 +3974,74 @@ def export_to_file(
         skip_binary=skip_binary,
         header_full_path=header_full_path,
         exclude_files=exclude_files,
+        observer=observer,
     )
 
     normalized_export_format = normalize_export_format(export_format, strict=True)
-    if normalized_export_format == "standard":
-        content = render_export_text(
-            root=root,
-            out_path=out_path,
-            profile_name=profile_name,
-            entries=entries,
-        )
-    elif normalized_export_format == "llm":
-        content = render_llm_export_text(
-            root=root,
-            out_path=out_path,
-            profile_name=profile_name,
-            entries=entries,
-        )
-
+    observer.checkpoint()
+    with observer.measure("render_ns"):
+        if normalized_export_format == "standard":
+            content = render_export_text(
+                root=root,
+                out_path=out_path,
+                profile_name=profile_name,
+                entries=entries,
+            )
+        elif normalized_export_format == "llm":
+            content = render_llm_export_text(
+                root=root,
+                out_path=out_path,
+                profile_name=profile_name,
+                entries=entries,
+            )
+    observer.checkpoint()
     if compression == EXPORT_COMPRESSION_ZIP:
-        _write_zip_dump_atomic(out_path, content, level)
+        _write_zip_dump_atomic(out_path, content, level, observer=observer)
     else:
-        ensure_parent_dir(out_path)
-        out_path.write_text(content, encoding="utf-8")
+        _write_text_dump_atomic(out_path, content, observer=observer)
     return (len(entries), skipped)
+
+
+def _execute_export_job(
+    job: xrt.ExportJob, observer: xrt.ExportObserver,
+) -> xrt.ExportResult:
+    """Execute one immutable job without accessing Tk or other UI state."""
+    included, skipped = export_to_file(
+        root=job.project_root,
+        out_path=job.output_path,
+        exclude_dirs=set(job.exclude_dirs),
+        patterns=list(job.include_patterns),
+        skip_binary=job.skip_binary,
+        header_full_path=job.header_full_path,
+        profile_name=job.profile_name,
+        exclude_files=set(job.exclude_files),
+        export_format=job.export_format,
+        compression=job.compression,
+        zip_level=job.zip_level,
+        cold_keep_extension=job.keep_original_extension,
+        cold_level=job.cold_level,
+        observer=observer,
+    )
+    # Publication has committed at this point. Cancellation cannot revoke it,
+    # and post-commit retention cleanup therefore remains mandatory.
+    deleted_old = 0
+    failed_delete = 0
+    if job.add_timestamp:
+        try:
+            deleted_old, failed_delete = cleanup_old_timestamped_outputs(
+                job.output_path, job.keep_old,
+            )
+        except Exception as exc:
+            failed_delete += 1
+            observer.set_metric("post_commit_cleanup_errors", 1)
+            observer.emit("PHASE_PROGRESS", "cleanup", message=str(exc))
+    return xrt.ExportResult(
+        included=included,
+        skipped=skipped,
+        output_path=job.output_path,
+        deleted_old=deleted_old,
+        failed_delete=failed_delete,
+    )
 
 
 def sanitize_profile_name(name: str) -> str:
@@ -3745,10 +4059,36 @@ DUMP_ROOT_PREFIX = "root:"
 WINDOWS_DRIVE_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
+class SpooledDumpFiles(Mapping[str, str]):
+    """Lazy UTF-8 views over verified temporary payloads."""
+
+    def __init__(self, records: Mapping[str, Path]) -> None:
+        self._records = dict(records)
+
+    def __getitem__(self, path: str) -> str:
+        return self._records[path].read_bytes().decode("utf-8", errors="strict")
+
+    def __iter__(self):
+        return iter(self._records)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+
 @dataclass(slots=True)
 class DumpSnapshot:
     source: Path
-    files: dict[str, str]
+    files: Mapping[str, str]
+    identities: Mapping[str, tuple[int, str]] | None = None
+    temporary: object | None = None
+
+    def close(self) -> None:
+        if self.temporary is not None:
+            self.temporary.cleanup()
+            self.temporary = None
+
+    def __del__(self) -> None:
+        self.close()
 
 
 @dataclass(slots=True, frozen=True)
@@ -3759,7 +4099,8 @@ class DumpImportEntry:
     text: str | None  # None only for non-UTF-8 COLD payloads preserved in raw_bytes
     exists: bool
     action: str
-    raw_bytes: bytes | None = None  # Readable/1 and COLD/1: byte-identical writes
+    raw_bytes: bytes | None = None  # Resident payloads within the explicit budget
+    spooled_path: Path | None = None  # Verified temporary payload outside the RAM budget
 
 
 @dataclass(slots=True, frozen=True)
@@ -3775,6 +4116,15 @@ class DumpImportPlan:
     source_root: str
     entries: tuple[DumpImportEntry, ...]
     skipped: tuple[DumpImportSkippedEntry, ...]
+    temporary: object | None = None
+
+    def close(self) -> None:
+        if self.temporary is not None:
+            self.temporary.cleanup()
+            self.temporary = None
+
+    def __del__(self) -> None:
+        self.close()
 
     @property
     def create_count(self) -> int:
@@ -3819,6 +4169,10 @@ class DumpDiffResult:
     removed: list[str]
     modified: list[str]
     unchanged: list[str]
+
+    def close(self) -> None:
+        self.old.close()
+        self.new.close()
 
     @property
     def changed_count(self) -> int:
@@ -3942,23 +4296,46 @@ def build_dump_import_plan(
     overwrite_existing: bool,
 ) -> DumpImportPlan:
     readable_files = _read_readable_files(dump_path)
-    cold_files = _read_cold_files(dump_path) if readable_files is None else None
-    import_items: list[tuple[str, str | None, bytes | None]] = []
-    if cold_files is not None:
-        # decode_cold validates the complete archive before any target planning.
-        # Non-UTF-8 payloads remain importable through raw_bytes only.
+    opened_cold = _open_verified_cold_stream(dump_path) if readable_files is None else None
+    temporary = None
+    import_items: list[tuple[str, str | None, bytes | None, Path | None]] = []
+    if opened_cold is not None:
+        stream, reader = opened_cold
         source_root = ""
-        for path, data in cold_files.items():
-            try:
-                content: str | None = data.decode("utf-8", errors="strict")
-            except UnicodeDecodeError:
-                content = None
-            import_items.append((path, content, data))
+        try:
+            temporary = tempfile.TemporaryDirectory(prefix="dumpit-cold-import-")
+            resident_remaining = COLD_STREAM_RESIDENT_BYTES
+            from dumpit_tool.cold_levels import is_cold_metadata_path
+            with stream:
+                for header_path, size, sha256 in reader.files():
+                    if is_cold_metadata_path(header_path):
+                        continue
+                    if size <= resident_remaining:
+                        data = _materialize_cold_payload(
+                            reader, header_path, size, sha256,
+                        )
+                        assert data is not None
+                        resident_remaining -= size
+                        try:
+                            content: str | None = data.decode("utf-8", errors="strict")
+                        except UnicodeDecodeError:
+                            content = None
+                        import_items.append((header_path, content, data, None))
+                    else:
+                        spooled = Path(temporary.name) / f"payload-{len(import_items)}.bin"
+                        with spooled.open("wb") as output:
+                            _materialize_cold_payload(
+                                reader, header_path, size, sha256, output,
+                            )
+                        import_items.append((header_path, None, None, spooled))
+        except BaseException:
+            if temporary is not None:
+                temporary.cleanup()
+            raise
     elif readable_files is not None:
-        # Complete validation by decode_readable precedes all import planning.
         source_root = ""
         import_items = [
-            (path, data.decode("utf-8"), data)
+            (path, data.decode("utf-8"), data, None)
             for path, data in readable_files.items()
         ]
     else:
@@ -3966,14 +4343,14 @@ def build_dump_import_plan(
         snapshot = parse_dump_text(dump_path, dump_text)
         source_root = extract_dump_root_from_text(dump_text)
         import_items = [
-            (path, content, None) for path, content in snapshot.files.items()
+            (path, content, None, None) for path, content in snapshot.files.items()
         ]
 
     entries: list[DumpImportEntry] = []
     skipped: list[DumpImportSkippedEntry] = []
     seen_rel_paths: set[str] = set()
 
-    for header_path, content, raw_bytes in import_items:
+    for header_path, content, raw_bytes, spooled_path in import_items:
         rel_path, reason = _dump_header_path_to_relative(header_path, source_root)
         if not rel_path:
             skipped.append(DumpImportSkippedEntry(source_header_path=header_path, reason=reason or "invalid path"))
@@ -4008,6 +4385,7 @@ def build_dump_import_plan(
                 exists=bool(exists),
                 action=action,
                 raw_bytes=raw_bytes,
+                spooled_path=spooled_path,
             )
         )
 
@@ -4017,6 +4395,7 @@ def build_dump_import_plan(
         source_root=source_root,
         entries=tuple(entries),
         skipped=tuple(skipped),
+        temporary=temporary,
     )
 
 
@@ -4033,10 +4412,11 @@ def execute_dump_import_plan(
     backup_root: Path | None = None
 
     if any(
-        entry.action != "skip_existing" and entry.raw_bytes is None and entry.text is None
+        entry.action != "skip_existing" and entry.raw_bytes is None
+        and entry.text is None and entry.spooled_path is None
         for entry in plan.entries
     ):
-        raise ValueError("Import entry has neither text nor raw byte payload.")
+        raise ValueError("Import entry has neither resident nor spooled payload.")
 
     if backup_overwritten and any(entry.action == "overwrite" for entry in plan.entries):
         backup_root = plan.target_root / ".dumpit_import_backup" / datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -4060,7 +4440,20 @@ def execute_dump_import_plan(
             backed_up += 1
 
         ensure_parent_dir(entry.target_path)
-        if entry.raw_bytes is not None:
+        if entry.spooled_path is not None:
+            temporary_target: Path | None = None
+            try:
+                with entry.spooled_path.open("rb") as source, tempfile.NamedTemporaryFile(
+                    mode="wb", dir=entry.target_path.parent,
+                    prefix=f".{entry.target_path.name}.", suffix=".tmp", delete=False,
+                ) as output:
+                    temporary_target = Path(output.name)
+                    shutil.copyfileobj(source, output, COLD_STREAM_COPY_BYTES)
+                os.replace(temporary_target, entry.target_path)
+            finally:
+                if temporary_target is not None:
+                    temporary_target.unlink(missing_ok=True)
+        elif entry.raw_bytes is not None:
             entry.target_path.write_bytes(entry.raw_bytes)
         else:
             entry.target_path.write_text(entry.text, encoding="utf-8")
@@ -4085,29 +4478,51 @@ def compare_dump_snapshots(old: DumpSnapshot, new: DumpSnapshot) -> DumpDiffResu
     added = sorted(new_paths - old_paths, key=str.lower)
     removed = sorted(old_paths - new_paths, key=str.lower)
     common = sorted(old_paths & new_paths, key=str.lower)
-    modified = [p for p in common if old.files[p] != new.files[p]]
-    unchanged = [p for p in common if old.files[p] == new.files[p]]
+    if old.identities is not None and new.identities is not None:
+        modified = [p for p in common if old.identities[p] != new.identities[p]]
+        unchanged = [p for p in common if old.identities[p] == new.identities[p]]
+    else:
+        modified = [p for p in common if old.files[p] != new.files[p]]
+        unchanged = [p for p in common if old.files[p] == new.files[p]]
     return DumpDiffResult(old=old, new=new, added=added, removed=removed, modified=modified, unchanged=unchanged)
 
 
 def _load_dump_snapshot(path: Path) -> DumpSnapshot:
-    cold_files = _read_cold_files(path)
-    if cold_files is None:
+    opened_cold = _open_verified_cold_stream(path)
+    if opened_cold is None:
         return parse_dump_text(path, read_dump_text(path))
-    files: dict[str, str] = {}
-    for name, data in cold_files.items():
-        try:
-            files[name] = data.decode("utf-8", errors="strict")
-        except UnicodeDecodeError as exc:
-            raise ValueError(
-                f"COLD Diff supports strict UTF-8 file payloads only: {name}"
-            ) from exc
-    return DumpSnapshot(source=path, files=files)
+    stream, reader = opened_cold
+    temporary = tempfile.TemporaryDirectory(prefix="dumpit-cold-diff-")
+    try:
+        records: dict[str, Path] = {}
+        identities: dict[str, tuple[int, str]] = {}
+        from dumpit_tool.cold_levels import is_cold_metadata_path
+        with stream:
+            for name, size, sha256 in reader.files():
+                if is_cold_metadata_path(name):
+                    continue
+                spooled = Path(temporary.name) / f"payload-{len(records)}.bin"
+                with spooled.open("wb") as output:
+                    _materialize_cold_payload(reader, name, size, sha256, output)
+                _validate_spooled_utf8(spooled, name)
+                records[name] = spooled
+                identities[name] = (size, sha256)
+        return DumpSnapshot(
+            source=path, files=SpooledDumpFiles(records),
+            identities=identities, temporary=temporary,
+        )
+    except BaseException:
+        temporary.cleanup()
+        raise
 
 
 def load_dump_diff(old_path: Path, new_path: Path) -> DumpDiffResult:
     old = _load_dump_snapshot(old_path)
-    new = _load_dump_snapshot(new_path)
+    try:
+        new = _load_dump_snapshot(new_path)
+    except BaseException:
+        old.close()
+        raise
     return compare_dump_snapshots(old, new)
 
 
@@ -4699,12 +5114,26 @@ class DumpItApp(tk.Tk):
         self.import_backup = tk.BooleanVar(value=True)
         self._last_import_plan: DumpImportPlan | None = None
 
+        # Asynchronous export runtime. Dummy applications used by legacy tests
+        # do not set this flag and retain the original synchronous methods.
+        self._export_async_enabled = True
+        self._export_runtime: xrt.ExportJobRuntime | None = None
+        self._export_runtime_after_id: str | None = None
+        self._export_operation = ""
+        self._export_watch_generation: int | None = None
+        self._export_ui_closing = False
+        self._batch_current_name = ""
+        self._batch_cancel_requested = False
+        self._batch_active = False
+        self._watch_export_pending = False
+
         # Watch settings (per profile)
         self.watch_poll_ms = tk.StringVar(value="1500")
         self.watch_quiet_ms = tk.StringVar(value="1200")
         self.watch_export_on_start = tk.BooleanVar(value=True)
 
         # Watch runtime state
+        self._watch_generation = 0
         self._watch_running = False
         self._watch_after_id: str | None = None
         self._watch_pending_export_id: str | None = None
@@ -5383,14 +5812,45 @@ class DumpItApp(tk.Tk):
         ttk.Entry(keep, textvariable=self.timestamp_keep_old, width=5).pack(side="left", padx=3)
         ttk.Checkbutton(options, text="Full path header", variable=self.header_full_path).grid(row=1, column=1, sticky="w")
 
-        ttk.Button(bottom, text="EXPORT", style="Export.TButton",
-                   command=self._export).pack(side="right", padx=(6, 2))
+        self.btn_export = ttk.Button(bottom, text="EXPORT", style="Export.TButton",
+                                     command=self._export)
+        self.btn_export.pack(side="right", padx=(6, 2))
 
         self._cold_controls = ttk.Frame(bottom)
         ttk.Checkbutton(self._cold_controls, text="Keep original extension",
                         variable=self.cold_keep_extension).pack(side="left", padx=(3, 12))
         ttk.Button(self._cold_controls, text="Export decoder…",
                    command=self._export_cold_decoder).pack(side="left")
+
+        # During export the settings are replaced, not extended: APPLY PATCH
+        # retains its position even when the application window has fixed height.
+        self._export_settings_widgets = tuple(source.winfo_children())
+        progress = ttk.Frame(source, padding=(7, 7))
+        progress.grid(row=0, column=0, columnspan=3, rowspan=5, sticky="nsew")
+        self._export_progress_panel = progress
+        progress.columnconfigure(0, weight=1)
+
+        self._export_phase_label = ttk.Label(progress, text="Preparing export…")
+        self._export_phase_label.grid(row=0, column=0, sticky="w", pady=(0, 3))
+        self._export_elapsed_label = ttk.Label(progress, text="0.0 s")
+        self._export_elapsed_label.grid(row=0, column=1, sticky="e", padx=(10, 0), pady=(0, 3))
+
+        self._export_progress_label = ttk.Label(
+            progress, text="", anchor="w", justify="left",
+        )
+        self._export_progress_label.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        self._export_progress_bar = ttk.Progressbar(
+            progress, mode="determinate", maximum=1,
+        )
+        self._export_progress_bar.grid(row=2, column=0, sticky="ew", pady=(0, 5))
+        self.btn_export_cancel = ttk.Button(
+            progress, text="Cancel", command=self._cancel_export, state="disabled",
+        )
+        self.btn_export_cancel.grid(row=2, column=1, sticky="e", padx=(10, 0), pady=(0, 5))
+
+        self._export_item_label = ttk.Label(progress, text="", anchor="w", justify="left")
+        self._export_item_label.grid(row=3, column=0, columnspan=2, sticky="ew")
+        progress.grid_remove()
         self._sync_export_compression_ui()
 
     def _on_cold_level_selected(self, _event=None) -> None:
@@ -5427,7 +5887,7 @@ class DumpItApp(tk.Tk):
         if not target:
             return
         try:
-            export_cold_decoder_bundle(Path(target))
+            export_cold_decoder_bundle(Path(target), cold_level=level)
         except Exception as exc:
             messagebox.showerror("Export decoder", str(exc))
             return
@@ -5622,6 +6082,26 @@ class DumpItApp(tk.Tk):
             messagebox.showerror("Error", str(e))
 
     def _export(self) -> None:
+        if not getattr(self, "_export_async_enabled", False):
+            self._export_synchronous()
+            return
+        if self._export_ui_closing:
+            return
+        runtime = self._export_runtime
+        if ((runtime is not None and runtime.active) or self._batch_active):
+            messagebox.showinfo("Export", "Another export is already active.")
+            return
+        try:
+            job = self._capture_current_export_job()
+            self._save_config(silent=True)
+            self._set_workspace_status("EXPORTING")
+            self._start_export_job(job, "manual")
+        except Exception as e:
+            self._log(f"Export failed: {e}")
+            self._set_workspace_status("EXPORT FAILED", error=True)
+            messagebox.showerror("Error", str(e))
+
+    def _export_synchronous(self) -> None:
         try:
             self._set_workspace_status("EXPORTING")
             self._run_export(show_message=True)
@@ -5631,6 +6111,278 @@ class DumpItApp(tk.Tk):
             self._log(f"Export failed: {e}")
             self._set_workspace_status("EXPORT FAILED", error=True)
             messagebox.showerror("Error", str(e))
+
+    def _capture_current_export_job(self) -> xrt.ExportJob:
+        """Capture every worker input before leaving the Tk thread."""
+        root = Path(normalize_ui_path(self.project_dir.get())).resolve()
+        if not root.exists():
+            raise FileNotFoundError("Project folder does not exist.")
+        patterns = normalize_patterns(parse_csv_list(self.include_patterns.get()))
+        exclude = {x.lower() for x in parse_csv_list(self.exclude_dirs.get())}
+        add_timestamp = self.add_timestamp.get()
+        keep_old = self._parse_timestamp_keep_old()
+        export_format = normalize_export_format(self.export_format.get(), strict=True)
+        compression_var = vars(self).get("export_compression")
+        level_var = vars(self).get("zip_level")
+        compression = normalize_export_compression(
+            compression_var.get() if compression_var is not None else DEFAULT_EXPORT_COMPRESSION,
+            strict=True,
+        )
+        zip_level = normalize_zip_level(
+            level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL,
+            strict=compression == EXPORT_COMPRESSION_ZIP,
+        )
+        cold_keep_var = vars(self).get("cold_keep_extension")
+        cold_level_var = vars(self).get("cold_level")
+        keep_cold_extension = cold_keep_var.get() if cold_keep_var is not None else False
+        chosen_cold_level = cold_level_var.get() if cold_level_var is not None else DEFAULT_COLD_LEVEL
+        out_path = resolve_export_output_path(
+            root,
+            normalize_ui_path(self.output_file.get().strip()),
+            add_timestamp,
+            export_format,
+            compression,
+            cold_keep_extension=keep_cold_extension,
+            cold_level=chosen_cold_level,
+        )
+        return xrt.ExportJob(
+            job_id=uuid.uuid4().hex,
+            project_root=root,
+            output_path=out_path,
+            profile_name=(self.profile_name.get().strip() or "Default"),
+            include_patterns=tuple(patterns),
+            exclude_dirs=frozenset(exclude),
+            exclude_files=frozenset(build_output_exclude_files(out_path, add_timestamp)),
+            skip_binary=self.skip_binary.get(),
+            header_full_path=self.header_full_path.get(),
+            export_format=export_format,
+            compression=compression,
+            zip_level=zip_level,
+            cold_level=(normalize_cold_level(chosen_cold_level)
+                        if compression == EXPORT_COMPRESSION_COLD else None),
+            add_timestamp=add_timestamp,
+            keep_old=keep_old,
+            keep_original_extension=keep_cold_extension,
+        )
+
+    def _capture_batch_export_job(self, name: str) -> xrt.ExportJob:
+        settings = self._read_profile_settings(name)
+        root, out_path, patterns, exclude_dirs, skip_binary, header_full_path, add_timestamp, keep_old, export_format = settings
+        if not root.exists():
+            raise FileNotFoundError(f"Project folder does not exist: {root}")
+        compression, zip_level = self._read_profile_compression(name)
+        section_name = self._sec_ci(self._profile_section(name)) or self._profile_section(name)
+        section = self._cp[section_name]
+        keep_cold_extension = section.getboolean("cold_keep_extension", fallback=False)
+        cold_level = normalize_cold_level(section.get("cold_level", DEFAULT_COLD_LEVEL))
+        return xrt.ExportJob(
+            job_id=uuid.uuid4().hex,
+            project_root=root,
+            output_path=out_path,
+            profile_name=name,
+            include_patterns=tuple(patterns),
+            exclude_dirs=frozenset(exclude_dirs),
+            exclude_files=frozenset(build_output_exclude_files(out_path, add_timestamp)),
+            skip_binary=skip_binary,
+            header_full_path=header_full_path,
+            export_format=export_format,
+            compression=compression,
+            zip_level=zip_level,
+            cold_level=cold_level if compression == EXPORT_COMPRESSION_COLD else None,
+            add_timestamp=add_timestamp,
+            keep_old=keep_old,
+            keep_original_extension=keep_cold_extension,
+        )
+
+    def _set_export_progress_visible(self, visible: bool) -> None:
+        """Swap the EXPORT settings and progress views in the same grid area."""
+        if visible:
+            for widget in self._export_settings_widgets:
+                if widget.winfo_manager() == "grid":
+                    widget.grid_remove()
+            self._export_progress_panel.grid()
+        else:
+            self._export_progress_panel.grid_remove()
+            # Restore every field to the same grid cell it had before export.
+            for widget in self._export_settings_widgets:
+                widget.grid()
+        # The window keeps a fixed height; re-fit after the swap so that
+        # APPLY PATCH cannot be clipped by a larger progress view.
+        if getattr(self, "_geometry_ready", False) and self.state() == "normal":
+            self._fit_workspace_height()
+
+    def _start_export_job(self, job: xrt.ExportJob, operation: str) -> xrt.ExportJobRuntime:
+        current = self._export_runtime
+        if ((current is not None and current.active)
+                or (operation != "batch" and self._batch_active)):
+            raise RuntimeError("Another export is already active.")
+        runtime = xrt.ExportJobRuntime(job, _execute_export_job)
+        self._export_runtime = runtime
+        self._export_operation = operation
+        self._export_watch_generation = (
+            self._watch_generation if operation == "watch" else None
+        )
+        self._set_export_progress_visible(True)
+        self._export_phase_label.configure(text="Preparing export…")
+        self._export_elapsed_label.configure(text="0.0 s")
+        self._export_progress_label.configure(text="Initializing export")
+        self._export_item_label.configure(text="")
+        self._export_progress_bar.configure(mode="indeterminate")
+        self._export_progress_bar.start(10)
+        self.btn_export_cancel.configure(state="normal")
+        self.btn_export.configure(state="disabled")
+        self._set_batch_running(True)
+        runtime.start()
+        self._export_runtime_after_id = self.after(50, self._poll_export_runtime)
+        return runtime
+
+    def _cancel_export(self) -> None:
+        runtime = self._export_runtime
+        if runtime is None or not runtime.active:
+            return
+        if self._export_operation == "batch":
+            self._batch_cancel_requested = True
+            self._batch_queue.clear()
+        if runtime.cancel():
+            self.btn_export_cancel.configure(state="disabled")
+            self._export_phase_label.configure(text="Cancelling…")
+            self._export_progress_label.configure(text="Waiting for a safe checkpoint")
+
+    def _poll_export_runtime(self) -> None:
+        self._export_runtime_after_id = None
+        runtime = self._export_runtime
+        if runtime is None:
+            return
+        for event in runtime.drain_events():
+            self._render_export_event(event)
+        if runtime.done:
+            self._finish_export_runtime(runtime)
+            return
+        self._export_runtime_after_id = self.after(50, self._poll_export_runtime)
+
+    def _render_export_event(self, event: xrt.ExportProgressEvent) -> None:
+        if event.event_type not in {
+            "JOB_STARTED", "PHASE_STARTED", "PHASE_PROGRESS", "PHASE_COMPLETED",
+            "JOB_COMPLETED", "JOB_CANCELLED", "JOB_FAILED",
+        }:
+            return
+        phase = event.phase.replace("_", " ") or event.event_type.lower()
+        self._export_phase_label.configure(text=phase.capitalize())
+        self._export_elapsed_label.configure(text=f"{event.elapsed_seconds:.1f} s elapsed")
+        if event.completed_units is not None:
+            total = str(event.total_units) if event.total_units is not None else "?"
+            units = f" {event.unit_name}" if event.unit_name else ""
+            detail = f"{event.completed_units:,} / {total}{units}"
+        else:
+            detail = event.message or "Processing…"
+        self._export_progress_label.configure(text=detail)
+        current_item = event.current_item or (event.message if event.completed_units is not None else "")
+        # Show a stable, readable pathname rather than an ever-growing status line.
+        if len(current_item) > 125:
+            current_item = "…" + current_item[-124:]
+        self._export_item_label.configure(text=current_item)
+        if event.total_units and (
+            event.completed_units is not None or event.event_type == "PHASE_STARTED"
+        ):
+            completed = event.completed_units or 0
+            self._export_progress_bar.stop()
+            self._export_progress_bar.configure(
+                mode="determinate", maximum=max(1, event.total_units),
+                value=min(completed, event.total_units),
+            )
+
+    def _finish_export_runtime(self, runtime: xrt.ExportJobRuntime) -> None:
+        if self._export_runtime is not runtime:
+            return
+        runtime.join()
+        for event in runtime.drain_events():
+            self._render_export_event(event)
+        if self._export_runtime_after_id is not None:
+            try:
+                self.after_cancel(self._export_runtime_after_id)
+            except Exception:
+                pass
+            self._export_runtime_after_id = None
+        operation = self._export_operation
+        watch_generation = self._export_watch_generation
+        self._export_runtime = None
+        self._export_operation = ""
+        self._export_watch_generation = None
+        self._export_progress_bar.stop()
+        # Release the export row before showing any terminal dialog.
+        self._set_export_progress_visible(False)
+        self.btn_export_cancel.configure(state="disabled")
+        self.btn_export.configure(state="normal")
+        self._set_batch_running(False)
+        result = runtime.result
+        error = runtime.error
+        state = runtime.state
+
+        if operation == "manual":
+            self._finish_manual_export(state, result, error)
+        elif operation == "batch":
+            self._finish_batch_export(state, result, error)
+        elif operation == "watch":
+            if watch_generation == self._watch_generation:
+                self._finish_watch_export(state, result, error)
+
+        if (not self._export_ui_closing and self._watch_running
+                and self._watch_export_pending and self._export_runtime is None
+                and operation == "manual"):
+            self._watch_export_pending = False
+            self.after(10, self._watch_export_now)
+
+    def _finish_manual_export(
+        self, state: str, result: xrt.ExportResult | None, error: BaseException | None,
+    ) -> None:
+        if state == xrt.COMPLETED and result is not None:
+            self._save_config(silent=True)
+            cleanup_msg = ""
+            if result.deleted_old or result.failed_delete:
+                cleanup_msg = (
+                    f"; timestamp cleanup deleted {result.deleted_old}, "
+                    f"failed {result.failed_delete}"
+                )
+            self._log(
+                f"OK: exported {result.included} files -> {result.output_path} "
+                f"(skipped read errors: {result.skipped}{cleanup_msg})"
+            )
+            self._log_metrics(result.metrics)
+            if self.lbl_status.cget("text") != "CONFIG SAVE FAILED":
+                self._set_workspace_status("EXPORT COMPLETE")
+            extra = ""
+            if result.deleted_old or result.failed_delete:
+                extra = (
+                    f"\nOld timestamped exports deleted: {result.deleted_old}"
+                    f"\nOld timestamped exports failed to delete: {result.failed_delete}"
+                )
+            messagebox.showinfo(
+                "Done",
+                f"Export completed.\nIncluded: {result.included}\n"
+                f"Skipped read errors: {result.skipped}{extra}\nOutput: {result.output_path}",
+            )
+        elif state == xrt.CANCELLED:
+            self._set_workspace_status("EXPORT CANCELLED")
+            self._log("Export cancelled before publication; the previous output was preserved.")
+        else:
+            self._set_workspace_status("EXPORT FAILED", error=True)
+            self._log(f"Export failed: {error}")
+            messagebox.showerror("Error", str(error))
+
+    def _log_metrics(self, metrics: dict[str, object] | None) -> None:
+        if not metrics:
+            return
+        total_ns = int(metrics.get("total_ns", 0))
+        phases = [
+            (name, int(value)) for name, value in metrics.items()
+            if name.endswith("_ns") and name != "total_ns" and isinstance(value, (int, float))
+        ]
+        phases.sort(key=lambda item: item[1], reverse=True)
+        dominant = ", ".join(
+            f"{name[:-3]}={value / 1_000_000_000:.2f}s" for name, value in phases[:4]
+        )
+        self._log(f"Export metrics: total={total_ns / 1_000_000_000:.2f}s" +
+                  (f"; {dominant}" if dominant else ""))
 
     # ---------- Profiles / Config ----------
     def _sec_ci(self, wanted: str) -> Optional[str]:
@@ -6107,7 +6859,25 @@ class DumpItApp(tk.Tk):
         self._log("Reset to defaults (not saved yet).")
 
     def _on_close(self) -> None:
+        if getattr(self, "_export_async_enabled", False):
+            self._export_ui_closing = True
+            self._watch_export_pending = False
+            self._batch_queue.clear()
+            self._batch_active = False
+            if self._export_runtime_after_id is not None:
+                try:
+                    self.after_cancel(self._export_runtime_after_id)
+                except Exception:
+                    pass
+                self._export_runtime_after_id = None
         self._watch_stop(log=False)
+        runtime = getattr(self, "_export_runtime", None)
+        if runtime is not None and runtime.active:
+            runtime.cancel()
+        if runtime is not None:
+            # Closing is the only intentional blocking wait. The worker is
+            # non-daemon and must reach a checkpoint before Tk is destroyed.
+            runtime.join()
         # persist batch selection
         try:
             self._store_batch_selection_to_config()
@@ -6116,6 +6886,7 @@ class DumpItApp(tk.Tk):
         if not self._save_config(silent=True):
             if not messagebox.askyesno("Save failed", "Configuration could not be saved. Exit anyway?"):
                 return
+        self._close_import_plan(getattr(self, "_last_import_plan", None))
         self._cleanup_diff_temp_html(log=True)
         self.destroy()
 
@@ -6271,6 +7042,7 @@ class DumpItApp(tk.Tk):
                 self.diff_output_format.set("patch")
 
     def _open_visual_diff(self) -> None:
+        diff = None
         try:
             self._cleanup_diff_temp_html(log=True)
             diff = self._load_current_diff()
@@ -6283,8 +7055,12 @@ class DumpItApp(tk.Tk):
             self._log(f"Diff HTML opened: {out_path}")
         except Exception as e:
             messagebox.showerror("Diff", str(e))
+        finally:
+            if diff is not None:
+                diff.close()
 
     def _save_delta_file(self) -> None:
+        diff = None
         try:
             diff = self._load_current_diff()
             self._suggest_diff_output_if_empty()
@@ -6304,6 +7080,9 @@ class DumpItApp(tk.Tk):
             messagebox.showinfo("Diff", f"Delta saved.\nOutput: {out_path}")
         except Exception as e:
             messagebox.showerror("Diff", str(e))
+        finally:
+            if diff is not None:
+                diff.close()
 
 
     # ---------- Apply Patch UI / Runner ----------
@@ -6963,15 +7742,31 @@ class DumpItApp(tk.Tk):
             target_root=target_root,
             overwrite_existing=bool(self.import_overwrite.get()),
         )
-        if not target_root.exists():
-            if not messagebox.askyesno("Import Dump", f"Target folder does not exist. Create it?\n\n{target_root}"):
-                raise ValueError("Target folder does not exist.")
-            target_root.mkdir(parents=True, exist_ok=True)
-        if not target_root.is_dir():
-            raise ValueError(f"Target path is not a folder: {target_root}")
+        try:
+            if not target_root.exists():
+                if not messagebox.askyesno("Import Dump", f"Target folder does not exist. Create it?\n\n{target_root}"):
+                    raise ValueError("Target folder does not exist.")
+                target_root.mkdir(parents=True, exist_ok=True)
+            if not target_root.is_dir():
+                raise ValueError(f"Target path is not a folder: {target_root}")
+        except BaseException:
+            plan.close()
+            raise
 
+        previous = getattr(self, "_last_import_plan", None)
+        if previous is not None:
+            previous.close()
         self._last_import_plan = plan
         return plan
+
+    def _close_import_plan(self, plan: DumpImportPlan | None) -> None:
+        if plan is None:
+            return
+        try:
+            plan.close()
+        finally:
+            if getattr(self, "_last_import_plan", None) is plan:
+                self._last_import_plan = None
 
     def _format_import_plan_summary(self, plan: DumpImportPlan) -> str:
         invalid_sample = ""
@@ -6995,6 +7790,7 @@ class DumpItApp(tk.Tk):
         )
 
     def _preview_dump_import(self) -> None:
+        plan = None
         try:
             plan = self._build_import_plan_from_ui()
             summary = self._format_import_plan_summary(plan)
@@ -7007,8 +7803,11 @@ class DumpItApp(tk.Tk):
             )
         except Exception as e:
             messagebox.showerror("Import Dump", str(e))
+        finally:
+            self._close_import_plan(plan)
 
     def _run_dump_import(self) -> None:
+        plan = None
         try:
             plan = self._build_import_plan_from_ui()
             summary = self._format_import_plan_summary(plan)
@@ -7054,6 +7853,8 @@ class DumpItApp(tk.Tk):
             messagebox.showinfo("Import Dump", final_summary)
         except Exception as e:
             messagebox.showerror("Import Dump", str(e))
+        finally:
+            self._close_import_plan(plan)
 
 
     def _build_watch_tab(self, parent: ttk.Frame, pad: dict) -> None:
@@ -7102,7 +7903,7 @@ class DumpItApp(tk.Tk):
         self.btn_watch_start.pack(side="left", padx=4)
         self.btn_watch_stop = ttk.Button(actions, text="Stop", command=self._watch_stop, state="disabled")
         self.btn_watch_stop.pack(side="left", padx=4)
-        ttk.Button(actions, text="Export now", command=lambda: self._run_export(show_message=True)).pack(side="left", padx=4)
+        ttk.Button(actions, text="Export now", command=self._export).pack(side="left", padx=4)
 
         details = ttk.LabelFrame(info, text="Activity")
         details.pack(fill="both", expand=True, padx=4, pady=(3, 5))
@@ -7243,6 +8044,7 @@ class DumpItApp(tk.Tk):
         self.watch_quiet_ms.set(str(quiet_ms))
         self._save_config(silent=True)
 
+        self._watch_generation += 1
         self._watch_running = True
         self._watch_profile_name = (self.profile_name.get().strip() or "Default")
         self._watch_root = root
@@ -7267,7 +8069,7 @@ class DumpItApp(tk.Tk):
         if self.watch_export_on_start.get():
             self._watch_last_export_summary = "Automatic export requested at start..."
             self._set_watch_status("Exporting")
-            self.after(10, self._watch_export_now)
+            self._watch_pending_export_id = self.after(10, self._watch_export_now)
         else:
             self._schedule_watch_tick()
 
@@ -7287,7 +8089,9 @@ class DumpItApp(tk.Tk):
         self._watch_pending_export_id = None
 
         was_running = self._watch_running
+        self._watch_generation += 1
         self._watch_running = False
+        self._watch_export_pending = False
         self._watch_export_in_progress = False
         self._watch_profile_name = ""
         self._watch_root = None
@@ -7340,6 +8144,80 @@ class DumpItApp(tk.Tk):
         self._schedule_watch_tick()
 
     def _watch_export_now(self) -> None:
+        if not getattr(self, "_export_async_enabled", False):
+            self._watch_export_now_synchronous()
+            return
+        self._watch_pending_export_id = None
+        if not self._watch_running or self._export_ui_closing:
+            return
+        runtime = self._export_runtime
+        if (self._watch_export_in_progress or self._batch_active
+                or (runtime is not None and runtime.active)):
+            # Multiple changes during one active job coalesce into one rerun.
+            self._watch_export_pending = True
+            self._set_watch_status("Export pending")
+            if self._watch_after_id is None:
+                self._schedule_watch_tick()
+            return
+        self._watch_export_pending = False
+        self._watch_export_in_progress = True
+        self._set_watch_status("Exporting")
+        try:
+            job = self._capture_current_export_job()
+            self._start_export_job(job, "watch")
+        except Exception as e:
+            self._watch_export_in_progress = False
+            self._watch_last_export_summary = f"Automatic export failed: {e}"
+            self._log(f"Watch auto-export failed: {e}")
+            self._watch_stop(log=False)
+            messagebox.showerror("Watch", str(e))
+
+    def _finish_watch_export(
+        self, state: str, result: xrt.ExportResult | None, error: BaseException | None,
+    ) -> None:
+        profile = self._watch_profile_name
+        self._watch_export_in_progress = False
+        if state == xrt.COMPLETED and result is not None:
+            self._watch_last_export_summary = (
+                f"Last automatic export at {datetime.now().strftime('%H:%M:%S')} — "
+                f"included {result.included}, skipped read errors {result.skipped}, "
+                f"output {result.output_path}"
+            )
+            self._log(f"Watch auto-export completed for '{profile}'.")
+            self._log_metrics(result.metrics)
+        elif state == xrt.CANCELLED:
+            self._watch_last_export_summary = "Automatic export cancelled."
+            self._log(f"Watch auto-export cancelled for '{profile}'.")
+        else:
+            self._watch_last_export_summary = f"Automatic export failed: {error}"
+            self._log(f"Watch auto-export failed: {error}")
+
+        if not self._watch_running:
+            return
+        if state not in {xrt.COMPLETED, xrt.CANCELLED}:
+            self._set_watch_status("Error")
+            self._watch_stop(log=False)
+            messagebox.showerror("Watch", str(error))
+            return
+        rerun = self._watch_export_pending
+        self._watch_export_pending = False
+        if not rerun:
+            try:
+                self._watch_snapshot = self._build_watch_snapshot()
+            except Exception as exc:
+                self._watch_last_export_summary = f"Watch snapshot failed: {exc}"
+                self._log(f"Watch snapshot failed: {exc}")
+                self._watch_stop(log=False)
+                self._set_watch_status("Error")
+                messagebox.showerror("Watch", str(exc))
+                return
+        self._set_watch_status("Export pending" if rerun else "Monitoring")
+        if rerun:
+            self.after(10, self._watch_export_now)
+        elif self._watch_after_id is None:
+            self._schedule_watch_tick()
+
+    def _watch_export_now_synchronous(self) -> None:
         self._watch_pending_export_id = None
         if not self._watch_running or self._watch_export_in_progress:
             return
@@ -7390,10 +8268,14 @@ class DumpItApp(tk.Tk):
             level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL,
             strict=compression == EXPORT_COMPRESSION_ZIP,
         )
+        cold_keep_var = vars(self).get("cold_keep_extension")
+        cold_level_var = vars(self).get("cold_level")
+        keep_cold_extension = cold_keep_var.get() if cold_keep_var is not None else False
+        chosen_cold_level = cold_level_var.get() if cold_level_var is not None else DEFAULT_COLD_LEVEL
         out_path = resolve_export_output_path(
             root, out, add_timestamp, export_format, compression,
-            cold_keep_extension=self.cold_keep_extension.get(),
-            cold_level=self.cold_level.get(),
+            cold_keep_extension=keep_cold_extension,
+            cold_level=chosen_cold_level,
         )
         exclude_files = build_output_exclude_files(out_path, add_timestamp)
 
@@ -7409,8 +8291,8 @@ class DumpItApp(tk.Tk):
             export_format=export_format,
             compression=compression,
             zip_level=zip_level,
-            cold_keep_extension=self.cold_keep_extension.get(),
-            cold_level=normalize_cold_level(self.cold_level.get()) if compression == EXPORT_COMPRESSION_COLD else None,
+            cold_keep_extension=keep_cold_extension,
+            cold_level=normalize_cold_level(chosen_cold_level) if compression == EXPORT_COMPRESSION_COLD else None,
         )
 
         deleted_old = 0
@@ -7633,6 +8515,12 @@ class DumpItApp(tk.Tk):
             pass
 
     def _run_batch(self, mode: str) -> None:
+        runtime = getattr(self, "_export_runtime", None)
+        if (getattr(self, "_export_async_enabled", False) and mode == "export"
+                and ((runtime is not None and runtime.active)
+                     or getattr(self, "_batch_active", False))):
+            messagebox.showinfo("Batch", "Another export is already active.")
+            return
         selected = self._get_selected_batch_profiles()
         if not selected:
             messagebox.showerror("Batch", "Select at least one profile.")
@@ -7647,6 +8535,10 @@ class DumpItApp(tk.Tk):
         self._batch_queue = list(selected)
         self._batch_mode = mode
         self._batch_results = []
+        self._batch_cancel_requested = False
+        self._batch_active = bool(
+            getattr(self, "_export_async_enabled", False) and mode == "export"
+        )
         self._set_batch_running(True)
         self.lbl_batch_status.configure(text=f"Running {mode}: 0/{len(self._batch_queue)}")
         self._log(f"Batch start ({mode}): {', '.join(selected)}")
@@ -7654,6 +8546,82 @@ class DumpItApp(tk.Tk):
         self.after(10, self._batch_step)
 
     def _batch_step(self) -> None:
+        if (not getattr(self, "_export_async_enabled", False)
+                or self._batch_mode != "export"):
+            self._batch_step_synchronous()
+            return
+        if self._export_ui_closing:
+            self._batch_queue.clear()
+            return
+        runtime = self._export_runtime
+        if runtime is not None and runtime.active:
+            return
+        if not self._batch_queue:
+            ok = sum(1 for _, status in self._batch_results if status == "OK")
+            err = sum(1 for _, status in self._batch_results if status == "ERR")
+            cancelled = sum(1 for _, status in self._batch_results if status == "CANCELLED")
+            self._set_batch_running(False)
+            self.lbl_batch_status.configure(
+                text=f"Done: OK {ok}, Errors {err}, Cancelled {cancelled}"
+            )
+            self._log(f"Batch done: OK {ok}, Errors {err}, Cancelled {cancelled}")
+            self._batch_current_name = ""
+            self._batch_cancel_requested = False
+            self._batch_active = False
+            messagebox.showinfo(
+                "Batch done",
+                f"Completed.\nOK: {ok}\nErrors: {err}\nCancelled: {cancelled}",
+            )
+            if (not self._export_ui_closing and self._watch_running
+                    and self._watch_export_pending):
+                self._watch_export_pending = False
+                self.after(10, self._watch_export_now)
+            return
+
+        name = self._batch_queue.pop(0)
+        self._batch_current_name = name
+        done = len(self._batch_results) + 1
+        total = done + len(self._batch_queue)
+        self.lbl_batch_status.configure(text=f"Running export: {done}/{total}")
+        try:
+            job = self._capture_batch_export_job(name)
+            self._start_export_job(job, "batch")
+        except Exception as e:
+            self._batch_results.append((name, "ERR"))
+            self._log(f"[{name}] ERROR: {e}")
+            self._batch_current_name = ""
+            self.after(10, self._batch_step)
+
+    def _finish_batch_export(
+        self, state: str, result: xrt.ExportResult | None, error: BaseException | None,
+    ) -> None:
+        name = self._batch_current_name
+        if state == xrt.COMPLETED and result is not None:
+            status = "OK"
+            cleanup_msg = ""
+            if result.deleted_old or result.failed_delete:
+                cleanup_msg = (
+                    f"; timestamp cleanup deleted {result.deleted_old}, "
+                    f"failed {result.failed_delete}"
+                )
+            self._log(
+                f"[{name}] OK: exported {result.included} files -> {result.output_path} "
+                f"(skipped read errors: {result.skipped}{cleanup_msg})"
+            )
+            self._log_metrics(result.metrics)
+        elif state == xrt.CANCELLED:
+            status = "CANCELLED"
+            self._log(f"[{name}] CANCELLED")
+        else:
+            status = "ERR"
+            self._log(f"[{name}] ERROR: {error}")
+        self._batch_results.append((name, status))
+        self._batch_current_name = ""
+        if status == "ERR" and self._batch_cancel_requested:
+            self._batch_queue.clear()
+        self.after(10, self._batch_step)
+
+    def _batch_step_synchronous(self) -> None:
         total = len(self._batch_queue) + len(self._batch_results)
 
         if not self._batch_queue:
@@ -7697,11 +8665,11 @@ class DumpItApp(tk.Tk):
                     zip_level=zip_level,
                     cold_keep_extension=(self._cp[self._sec_ci(self._profile_section(name)) or self._profile_section(name)]
                                          .getboolean("cold_keep_extension", fallback=False)
-                                         if getattr(self, "_cp", None) is not None else False),
+                                         if vars(self).get("_cp") is not None else False),
                     cold_level=(normalize_cold_level(self._cp[
                         self._sec_ci(self._profile_section(name)) or self._profile_section(name)
                     ].get("cold_level", DEFAULT_COLD_LEVEL))
-                        if compression == EXPORT_COMPRESSION_COLD and getattr(self, "_cp", None) is not None
+                        if compression == EXPORT_COMPRESSION_COLD and vars(self).get("_cp") is not None
                         else (DEFAULT_COLD_LEVEL if compression == EXPORT_COMPRESSION_COLD else None)),
                 )
                 cleanup_msg = ""
