@@ -266,6 +266,48 @@ def test_reconstruct_button_opens_import_dialog(workspace):
     dialogs[0].destroy()
 
 
+def test_zip2ascii_button_position_and_job_capture(workspace, monkeypatch):
+    start, _, first, _, _ = workspace
+    app = start()
+    button = app._zip2ascii_button
+    assert button.cget("text") == "Zip2Ascii"
+    reconstruct = next(
+        child for child in button.master.winfo_children()
+        if isinstance(child, ttk.Button) and child.cget("text") == "Reconstruct"
+    )
+    app.update()
+    packed_buttons = sorted(
+        (child for child in button.master.winfo_children()
+         if isinstance(child, ttk.Button) and child.winfo_manager() == "pack"),
+        key=lambda child: child.winfo_x(),
+    )
+    position = packed_buttons.index(button)
+    assert packed_buttons[position + 1] is reconstruct
+
+    source = first / "archive.zip"
+    source.write_bytes(b"test archive")
+    output = first / "archive.cold.txt"
+    monkeypatch.setattr(e.filedialog, "askopenfilename", lambda **_kwargs: str(source))
+    save_options = {}
+
+    def choose_output(**kwargs):
+        save_options.update(kwargs)
+        return str(output)
+
+    monkeypatch.setattr(e.filedialog, "asksaveasfilename", choose_output)
+    captured = []
+    app._start_export_job = lambda job, operation: captured.append((job, operation))
+    button.invoke()
+    assert save_options["initialfile"] == "archive.zip.cold.txt"
+    assert save_options["defaultextension"] == ".txt"
+    assert len(captured) == 1
+    job, operation = captured[0]
+    assert operation == "zip2ascii"
+    assert job.archive_path == source.resolve()
+    assert job.output_path == output.resolve()
+    assert job.cold_ascii is True
+
+
 def test_per_tab_menu_targets_its_own_profile(workspace):
     start, _, _, _, _ = workspace
     app = start()

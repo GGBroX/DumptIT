@@ -12,7 +12,11 @@ import configparser
 import json
 import hashlib
 import lzma
+import stat
+import tarfile
+import unicodedata
 import zipfile
+import zlib
 import difflib
 import html as html_lib
 import tempfile
@@ -74,6 +78,10 @@ LEGACY_EXPORT_COMPRESSION_VALUES = EXPORT_COMPRESSION_VALUES + (EXPORT_COMPRESSI
 DEFAULT_EXPORT_COMPRESSION = EXPORT_COMPRESSION_NONE
 DEFAULT_ZIP_LEVEL = "6"
 MAX_DUMP_DECOMPRESSED_BYTES = 1024 * 1024 * 1024
+MAX_ZIP2ASCII_FILE_BYTES = 1024 * 1024 * 1024
+MAX_ZIP2ASCII_TOTAL_BYTES = 1024 * 1024 * 1024
+MAX_ZIP2ASCII_MEMBERS = 200000
+ZIP2ASCII_SUPPORTED_FORMATS = "ZIP, TAR, TAR.GZ, TAR.BZ2, TAR.XZ"
 _DUMP_COMPRESSION_SUFFIXES = (".zip", ".xz", ".cold")
 
 
@@ -331,6 +339,222 @@ def _write_cold_dump_atomic(
     """Single COLD payload; optional self-decoding ASCII transport."""
     _write_cold_one_atomic(out_path, files, observer=observer,
                            ascii_compressed=ascii_compressed)
+
+
+@dataclass(frozen=True)
+class _Zip2AsciiPayload:
+    """Reopen one archive member while pack_sources verifies its identity."""
+
+    size: int
+    sha256: str
+    opener: Callable[[], object]
+
+    def open(self):
+        return self.opener()
+
+
+_ZIP2ASCII_WINDOWS_DEVICES = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{index}" for index in range(1, 10)}
+    | {f"LPT{index}" for index in range(1, 10)}
+)
+
+
+def _zip2ascii_member_path(raw: str) -> str:
+    """Validate a portable, NFC relative path before it enters COLD."""
+    if not isinstance(raw, str) or not raw or len(raw) > 4096:
+        raise ValueError("Invalid archive member path")
+    if raw != unicodedata.normalize("NFC", raw):
+        raise ValueError(f"Archive member path is not NFC: {raw!r}")
+    if "\\" in raw or "\0" in raw or raw.startswith("/"):
+        raise ValueError(f"Unsafe archive member path: {raw!r}")
+    if any(unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in raw):
+        raise ValueError(f"Unsupported Unicode in archive member path: {raw!r}")
+    parts = raw.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValueError(f"Unsafe archive member path: {raw!r}")
+    for part in parts:
+        if part != part.rstrip(" .") or any(char in ':*?"<>|' for char in part):
+            raise ValueError(f"Windows-unsafe archive member path: {raw!r}")
+        if part.split(".", 1)[0].upper() in _ZIP2ASCII_WINDOWS_DEVICES:
+            raise ValueError(f"Reserved Windows device in archive path: {raw!r}")
+    return raw
+
+
+def _zip2ascii_path_id(path: str) -> str:
+    return unicodedata.normalize("NFC", path.casefold())
+
+
+class _Zip2AsciiSourceBuilder:
+    """Validate and hash archive members with bounded memory and output."""
+
+    def __init__(self, observer: xrt.ExportObserver):
+        self.observer = observer
+        self.sources: dict[str, _Zip2AsciiPayload] = {}
+        self.members = 0
+        self.total_bytes = 0
+        self._files: dict[str, str] = {}
+        self._directories: set[str] = set()
+
+    def _register(self, raw: str, *, directory: bool) -> str:
+        self.members += 1
+        if self.members > MAX_ZIP2ASCII_MEMBERS:
+            raise ValueError(f"Archive exceeds the {MAX_ZIP2ASCII_MEMBERS} member limit")
+        path = _zip2ascii_member_path(raw)
+        identity = _zip2ascii_path_id(path)
+        parts = path.split("/")
+        parents = {"/".join(parts[:index]) for index in range(1, len(parts))}
+        parent_ids = {_zip2ascii_path_id(parent) for parent in parents}
+        if parent_ids & self._files.keys():
+            raise ValueError(f"Archive file/directory conflict: {path!r}")
+        if directory:
+            if identity in self._files:
+                raise ValueError(f"Archive file/directory conflict: {path!r}")
+            self._directories.add(identity)
+        else:
+            if identity in self._files:
+                raise ValueError(f"Duplicate or colliding archive path: {path!r}")
+            if identity in self._directories:
+                raise ValueError(f"Archive file/directory conflict: {path!r}")
+            self._files[identity] = path
+        self._directories.update(parent_ids)
+        return path
+
+    def _progress(self, path: str) -> None:
+        self.observer.progress(
+            "archive_read", self.members, None, "members", path,
+        )
+
+    def add_directory(self, raw: str) -> None:
+        path = self._register(raw[:-1] if raw.endswith("/") else raw, directory=True)
+        self._progress(path)
+
+    def add_file(self, raw: str, declared_size: int, opener: Callable[[], object]) -> None:
+        path = self._register(raw, directory=False)
+        if type(declared_size) is not int or declared_size < 0:
+            raise ValueError(f"Invalid declared size for archive member: {path!r}")
+        if declared_size > MAX_ZIP2ASCII_FILE_BYTES:
+            raise ValueError(f"Archive member exceeds the file size limit: {path!r}")
+        if self.total_bytes + declared_size > MAX_ZIP2ASCII_TOTAL_BYTES:
+            raise ValueError("Archive exceeds the total decompressed size limit")
+        digest = hashlib.sha256()
+        actual_size = 0
+        with opener() as stream:
+            while True:
+                self.observer.checkpoint()
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                actual_size += len(chunk)
+                if actual_size > MAX_ZIP2ASCII_FILE_BYTES:
+                    raise ValueError(f"Archive member exceeds the file size limit: {path!r}")
+                if self.total_bytes + actual_size > MAX_ZIP2ASCII_TOTAL_BYTES:
+                    raise ValueError("Archive exceeds the total decompressed size limit")
+                digest.update(chunk)
+        if actual_size != declared_size:
+            raise ValueError(f"Archive member size mismatch: {path!r}")
+        self.total_bytes += actual_size
+        self.sources[path] = _Zip2AsciiPayload(
+            actual_size, digest.hexdigest(), opener,
+        )
+        self._progress(path)
+
+
+def _open_zip2ascii_tar_member(archive: tarfile.TarFile, member: tarfile.TarInfo):
+    stream = archive.extractfile(member)
+    if stream is None:
+        raise OSError(f"Cannot read TAR member: {member.name!r}")
+    return stream
+
+
+def _finish_zip2ascii_conversion(
+    builder: _Zip2AsciiSourceBuilder, out_path: Path,
+    observer: xrt.ExportObserver,
+) -> tuple[int, int]:
+    observer.phase_completed(
+        "archive_read", builder.members, builder.members, "members",
+    )
+    _write_cold_dump_atomic(
+        out_path, builder.sources, observer=observer, ascii_compressed=True,
+    )
+    return len(builder.sources), 0
+
+
+def _convert_zip2ascii_zip(
+    archive: zipfile.ZipFile, out_path: Path, observer: xrt.ExportObserver,
+) -> tuple[int, int]:
+    builder = _Zip2AsciiSourceBuilder(observer)
+    observer.phase_started("archive_read", unit_name="members")
+    for member in archive.infolist():
+        if member.is_dir():
+            builder.add_directory(member.filename)
+            continue
+        mode = (member.external_attr >> 16) & 0xFFFF
+        file_type = stat.S_IFMT(mode)
+        if member.create_system == 3 and file_type not in (0, stat.S_IFREG):
+            raise ValueError(f"Non-regular ZIP member is not supported: {member.filename!r}")
+        if member.flag_bits & 0x1:
+            raise ValueError(f"Encrypted ZIP member is not supported: {member.filename!r}")
+        builder.add_file(
+            member.filename, member.file_size,
+            lambda archive=archive, member=member: archive.open(member, "r"),
+        )
+    return _finish_zip2ascii_conversion(builder, out_path, observer)
+
+
+def _convert_zip2ascii_tar(
+    archive: tarfile.TarFile, out_path: Path, observer: xrt.ExportObserver,
+) -> tuple[int, int]:
+    builder = _Zip2AsciiSourceBuilder(observer)
+    observer.phase_started("archive_read", unit_name="members")
+    for member in archive:
+        if member.isdir():
+            builder.add_directory(member.name)
+        elif member.isfile():
+            builder.add_file(
+                member.name, member.size,
+                lambda archive=archive, member=member: _open_zip2ascii_tar_member(archive, member),
+            )
+        else:
+            raise ValueError(f"Non-regular TAR member is not supported: {member.name!r}")
+    return _finish_zip2ascii_conversion(builder, out_path, observer)
+
+
+def convert_archive_to_ascii(
+    archive_path: Path, out_path: Path, *,
+    observer: xrt.ExportObserver | None = None,
+) -> tuple[int, int]:
+    """Convert supported archives to atomic, self-decoding COLD-ASCII/1.
+
+    ZIP and TAR variants are detected by opening them, not by filename suffix.
+    RAR, 7Z and other formats require a decoder that is not part of DumpIt.
+    """
+    source = Path(archive_path).resolve()
+    output = Path(out_path).resolve()
+    if not source.exists():
+        raise FileNotFoundError(f"Archive does not exist: {source}")
+    if not source.is_file():
+        raise ValueError(f"Archive path is not a file: {source}")
+    if canon_path(source) == canon_path(output):
+        raise ValueError("Input archive and ASCII output must be different files")
+    observer = observer or xrt.ExportObserver()
+    observer.checkpoint()
+    try:
+        if zipfile.is_zipfile(source):
+            with zipfile.ZipFile(source, "r") as archive:
+                return _convert_zip2ascii_zip(archive, output, observer)
+        with tarfile.open(source, "r:*") as archive:
+            return _convert_zip2ascii_tar(archive, output, observer)
+    except xrt.ExportCancelled:
+        raise
+    except ValueError:
+        raise
+    except (EOFError, RuntimeError, NotImplementedError,
+            zipfile.BadZipFile, tarfile.TarError, lzma.LZMAError, zlib.error) as exc:
+        raise ValueError(
+            f"Invalid, corrupted or unsupported archive. Supported formats: "
+            f"{ZIP2ASCII_SUPPORTED_FORMATS}. {exc}"
+        ) from exc
 
 
 def _read_dump_archive_bytes(path: Path) -> bytes | None:
@@ -3957,25 +4181,59 @@ def export_to_file(
     return (len(entries), skipped)
 
 
+def build_zip2ascii_job(archive_path: Path, out_path: Path) -> xrt.ExportJob:
+    """Capture all Zip2Ascii inputs before starting the worker thread."""
+    source = Path(archive_path).resolve()
+    output = Path(out_path).resolve()
+    if not source.is_file():
+        raise ValueError(f"Archive path is not a file: {source}")
+    if canon_path(source) == canon_path(output):
+        raise ValueError("Input archive and ASCII output must be different files")
+    return xrt.ExportJob(
+        job_id=uuid.uuid4().hex,
+        project_root=source.parent,
+        output_path=output,
+        profile_name="Zip2Ascii",
+        include_patterns=("*",),
+        exclude_dirs=frozenset(),
+        exclude_files=frozenset({canon_path(output)}),
+        skip_binary=False,
+        header_full_path=False,
+        export_format=EXPORT_FORMAT_STANDARD,
+        compression=EXPORT_COMPRESSION_COLD,
+        zip_level=int(DEFAULT_ZIP_LEVEL),
+        add_timestamp=False,
+        keep_old=0,
+        keep_original_extension=False,
+        cold_ascii=True,
+        archive_path=source,
+    )
+
+
 def _execute_export_job(
     job: xrt.ExportJob, observer: xrt.ExportObserver,
 ) -> xrt.ExportResult:
     """Execute one immutable job without accessing Tk or other UI state."""
-    included, skipped = export_to_file(
-        root=job.project_root,
-        out_path=job.output_path,
-        exclude_dirs=set(job.exclude_dirs),
-        patterns=list(job.include_patterns),
-        skip_binary=job.skip_binary,
-        header_full_path=job.header_full_path,
-        profile_name=job.profile_name,
-        exclude_files=set(job.exclude_files),
-        export_format=job.export_format,
-        compression=job.compression,
-        zip_level=job.zip_level,
-        cold_ascii=job.cold_ascii,
-        observer=observer,
-    )
+    if getattr(job, "archive_path", None) is None:
+        included, skipped = export_to_file(
+            root=job.project_root,
+            out_path=job.output_path,
+            exclude_dirs=set(job.exclude_dirs),
+            patterns=list(job.include_patterns),
+            skip_binary=job.skip_binary,
+            header_full_path=job.header_full_path,
+            profile_name=job.profile_name,
+            exclude_files=set(job.exclude_files),
+            export_format=job.export_format,
+            compression=job.compression,
+            zip_level=job.zip_level,
+            cold_ascii=job.cold_ascii,
+            observer=observer,
+        )
+    else:
+        included, skipped = convert_archive_to_ascii(
+            job.archive_path, job.output_path, observer=observer,
+        )
     # Publication has committed at this point. Cancellation cannot revoke it,
     # and post-commit retention cleanup therefore remains mandatory.
     deleted_old = 0
@@ -5396,6 +5654,12 @@ class DumpItApp(tk.Tk):
         ttk.Button(bar, text="Reconstruct", command=self._show_reconstruct_dialog).pack(
             side="right", padx=(0, 6),
         )
+        # Right-side packing is reversed visually: this places Zip2Ascii immediately
+        # to the left of Reconstruct without changing the existing commands.
+        self._zip2ascii_button = ttk.Button(
+            bar, text="Zip2Ascii", command=self._zip2ascii,
+        )
+        self._zip2ascii_button.pack(side="right", padx=(0, 6))
         tabs = ttk.Frame(parent)
         tabs.pack(fill="x")
         self._tabs_canvas = tk.Canvas(tabs, height=34, highlightthickness=0,
@@ -5972,6 +6236,48 @@ class DumpItApp(tk.Tk):
         if f:
             self.output_file.set(normalize_ui_path(f))
 
+    def _zip2ascii(self) -> None:
+        """Choose an archive and publish a COLD-ASCII dump through Export runtime."""
+        if self._export_ui_closing:
+            return
+        runtime = self._export_runtime
+        if ((runtime is not None and runtime.active) or self._batch_active):
+            messagebox.showinfo("Zip2Ascii", "Another export is already active.")
+            return
+        try:
+            initialdir = normalize_ui_path(self.project_dir.get()) or str(get_default_project_dir())
+            source = filedialog.askopenfilename(
+                title="Zip2Ascii: select a compressed archive",
+                initialdir=initialdir,
+                filetypes=[
+                    ("Supported archives",
+                     "*.zip *.tar *.tgz *.tar.gz *.tbz2 *.tar.bz2 *.txz *.tar.xz"),
+                    ("All files", "*.*"),
+                ],
+            )
+            if not source:
+                return
+            source_path = Path(normalize_ui_path(source)).resolve()
+            target = filedialog.asksaveasfilename(
+                title="Zip2Ascii: choose the ASCII COLD output",
+                initialdir=str(source_path.parent),
+                initialfile=f"{source_path.name}.cold.txt",
+                defaultextension=".txt",
+                filetypes=[("COLD ASCII text", "*.txt"), ("All files", "*.*")],
+            )
+            if not target:
+                return
+            job = build_zip2ascii_job(
+                source_path, Path(normalize_ui_path(target)).resolve(),
+            )
+            self._log(f"Zip2Ascii started: {job.archive_path} -> {job.output_path}")
+            self._set_workspace_status("ZIP2ASCII")
+            self._start_export_job(job, "zip2ascii")
+        except Exception as exc:
+            self._set_workspace_status("ZIP2ASCII FAILED", error=True)
+            self._log(f"Zip2Ascii failed: {exc}")
+            messagebox.showerror("Zip2Ascii", str(exc))
+
     def _ensure_output_default(self) -> None:
         if not self.output_file.get().strip():
             root = Path(normalize_ui_path(self.project_dir.get())).resolve()
@@ -6162,6 +6468,9 @@ class DumpItApp(tk.Tk):
         self._export_progress_bar.start(10)
         self.btn_export_cancel.configure(state="normal")
         self.btn_export.configure(state="disabled")
+        zip2ascii_button = vars(self).get("_zip2ascii_button")
+        if operation == "zip2ascii" and zip2ascii_button is not None:
+            zip2ascii_button.configure(state="disabled")
         self._set_batch_running(True)
         runtime.start()
         self._export_runtime_after_id = self.after(50, self._poll_export_runtime)
@@ -6244,6 +6553,9 @@ class DumpItApp(tk.Tk):
         self._set_export_progress_visible(False)
         self.btn_export_cancel.configure(state="disabled")
         self.btn_export.configure(state="normal")
+        zip2ascii_button = vars(self).get("_zip2ascii_button")
+        if operation == "zip2ascii" and zip2ascii_button is not None:
+            zip2ascii_button.configure(state="normal")
         self._set_batch_running(False)
         result = runtime.result
         error = runtime.error
@@ -6256,12 +6568,36 @@ class DumpItApp(tk.Tk):
         elif operation == "watch":
             if watch_generation == self._watch_generation:
                 self._finish_watch_export(state, result, error)
+        elif operation == "zip2ascii":
+            self._finish_zip2ascii(state, result, error)
 
         if (not self._export_ui_closing and self._watch_running
                 and self._watch_export_pending and self._export_runtime is None
                 and operation == "manual"):
             self._watch_export_pending = False
             self.after(10, self._watch_export_now)
+
+    def _finish_zip2ascii(
+        self, state: str, result: xrt.ExportResult | None, error: BaseException | None,
+    ) -> None:
+        if state == xrt.COMPLETED and result is not None:
+            self._log(
+                f"Zip2Ascii completed: {result.included} files -> {result.output_path}"
+            )
+            self._log_metrics(result.metrics)
+            self._set_workspace_status("ZIP2ASCII COMPLETE")
+            messagebox.showinfo(
+                "Zip2Ascii",
+                f"ASCII COLD archive created.\nFiles: {result.included}\n"
+                f"Output: {result.output_path}",
+            )
+        elif state == xrt.CANCELLED:
+            self._set_workspace_status("ZIP2ASCII CANCELLED")
+            self._log("Zip2Ascii cancelled before publication; the previous output was preserved.")
+        else:
+            self._set_workspace_status("ZIP2ASCII FAILED", error=True)
+            self._log(f"Zip2Ascii failed: {error}")
+            messagebox.showerror("Zip2Ascii", str(error))
 
     def _finish_manual_export(
         self, state: str, result: xrt.ExportResult | None, error: BaseException | None,

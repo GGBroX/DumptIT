@@ -51,6 +51,7 @@ class ExportJob:
     keep_old: int
     keep_original_extension: bool
     cold_ascii: bool = False
+    archive_path: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
