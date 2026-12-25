@@ -55,9 +55,9 @@ class ColdProductIntegrationETests(unittest.TestCase):
             "L3": ("0.5.0", None, None, None),
             "L4": ("0.6.0", "DUMP-COLD-L4-STRUCTURE/2", None, None),
             "L5": (
-                "0.8.0", "DUMP-COLD-L4-STRUCTURE/2",
-                "DUMP-COLD-L5-PARTITIONED-DEPENDENCY-GRAPH/3",
-                "DUMP-COLD-L5-CONTEXT-INDEX/2",
+                "0.10.0", "DUMP-COLD-L4-STRUCTURE/2",
+                "DUMP-COLD-L5-PARTITIONED-DEPENDENCY-GRAPH/5",
+                "DUMP-COLD-L5-CONTEXT-INDEX/3",
             ),
         }
         for level, (decoder_min, structure, graph, context) in expected.items():

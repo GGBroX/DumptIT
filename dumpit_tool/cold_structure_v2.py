@@ -114,16 +114,16 @@ class StructureSpool:
         self._summary = summary
         self._inventory_sha256 = digest.hexdigest()
 
-    def write_to(self, stream) -> dict[str, object]:
+    def write_to(self, stream, *, compress: bool = False) -> dict[str, object]:
         if self._written:
             raise ValueError("L4 spool cannot be written twice")
         from .cold_codec_v2 import _PagedTreeWriter
 
         self._finalize()
-        inventory = _PagedTreeWriter(stream, INVENTORY_KIND)
-        coverage = _PagedTreeWriter(stream, COVERAGE_KIND)
-        symbols = _PagedTreeWriter(stream, SYMBOLS_KIND)
-        locators = _PagedTreeWriter(stream, LOCATORS_KIND)
+        inventory = _PagedTreeWriter(stream, INVENTORY_KIND, compress=compress)
+        coverage = _PagedTreeWriter(stream, COVERAGE_KIND, compress=compress)
+        symbols = _PagedTreeWriter(stream, SYMBOLS_KIND, compress=compress)
+        locators = _PagedTreeWriter(stream, LOCATORS_KIND, compress=compress)
         for path, size, sha256 in self._connection.execute(
             "SELECT path, size, sha256 FROM inventory ORDER BY path COLLATE BINARY"
         ):

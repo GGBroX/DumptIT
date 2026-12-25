@@ -236,6 +236,36 @@ def test_plus_menu_and_on_demand_diagnostics(workspace):
     assert not app.log.winfo_ismapped()
 
 
+def test_reconstruct_button_opens_import_dialog(workspace):
+    start, _, first, _, legacy = workspace
+    app = start()
+    assert "Reconstruct" in mapped_texts(app)
+    assert "Import Dump" not in mapped_texts(app)
+
+    def find_reconstruct(widget):
+        for child in widget.winfo_children():
+            if isinstance(child, ttk.Button) and child.cget("text") == "Reconstruct":
+                return child
+            found = find_reconstruct(child)
+            if found is not None:
+                return found
+        return None
+
+    button = find_reconstruct(app)
+    assert button is not None
+    app.import_target_dir.set(str(legacy))
+    button.invoke()
+    assert app.import_target_dir.get() == str(first.resolve())
+    app.update()
+    dialogs = [widget for widget in app.winfo_children() if isinstance(widget, tk.Toplevel)]
+    assert len(dialogs) == 1
+    visible = mapped_texts(dialogs[0])
+    assert "Import Dump" in visible
+    assert "Preview import" in visible
+    assert "Import dump" in visible
+    dialogs[0].destroy()
+
+
 def test_per_tab_menu_targets_its_own_profile(workspace):
     start, _, _, _, _ = workspace
     app = start()

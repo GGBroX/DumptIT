@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import __future__
 import ast
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import nullcontext
 import hashlib
 import io
@@ -28,20 +28,31 @@ from .cold_structure_v2 import (
     COMPATIBLE_ANALYZER_VERSIONS,
 )
 
-SCHEMA = "DUMP-COLD-L5-PARTITIONED-DEPENDENCY-GRAPH/3"
+SCHEMA = "DUMP-COLD-L5-PARTITIONED-DEPENDENCY-GRAPH/5"
+REFERENCE_SCHEMA = "DUMP-COLD-L5-PARTITIONED-DEPENDENCY-GRAPH/4"
+LEGACY_SCHEMA = "DUMP-COLD-L5-PARTITIONED-DEPENDENCY-GRAPH/3"
 PARTITION_SCHEMA = "DUMP-COLD-L5-PARTITION/3"
 PARTITIONER_VERSION = "3.0.0"
-DECODER_MIN = "0.7.0"
+DECODER_MIN = "0.10.0"
+REFERENCE_DECODER_MIN = "0.9.0"
+LEGACY_DECODER_MIN = "0.7.0"
 MAX_PARTITION_SOURCE_BYTES = 4 * 1024 * 1024
 MAX_PARTITION_NODES = 8192
 MAX_SCANNED_EDGES_PER_OPERATION = 2_000_000
 MAX_EXPLORED_NODES_PER_OPERATION = 5000
 MAX_EXPLORED_RELATIONS_PER_OPERATION = 20_000
 MAX_TARGETS_PER_QUERY = 64
-NODE_KIND = "graph-nodes-v3"
-PARTITION_KIND = "graph-partitions-v3"
-OUTGOING_KIND = "graph-outgoing-v3"
-INCOMING_KIND = "graph-incoming-v3"
+MAX_NODE_CACHE_ENTRIES = 2048
+MAX_NODE_CACHE_BYTES = 4 * 1024 * 1024
+NODE_KIND = "graph-nodes-v4"
+PARTITION_KIND = "graph-partitions-v4"
+OUTGOING_KIND = "graph-outgoing-v4"
+INCOMING_KIND = "graph-incoming-v5"
+REFERENCE_INCOMING_KIND = "graph-incoming-v4"
+LEGACY_NODE_KIND = "graph-nodes-v3"
+LEGACY_PARTITION_KIND = "graph-partitions-v3"
+LEGACY_OUTGOING_KIND = "graph-outgoing-v3"
+LEGACY_INCOMING_KIND = "graph-incoming-v3"
 KEY_SEPARATOR = "\x1e"
 RANGE_SEPARATOR = "\x1f"
 MAX_KEY_SUFFIX = "\U0010ffff"
@@ -77,6 +88,30 @@ def _partition_id(key: str) -> str:
 
 def _edge_key(partition: str, identifier: str) -> str:
     return partition + KEY_SEPARATOR + identifier
+
+
+EDGE_STORED_FIELDS = frozenset({
+    "source", "target", "relation", "line", "column", "detection",
+    "resolution", "details",
+})
+EDGE_DERIVED_FIELDS = frozenset({
+    "id", "path", "source_partition", "source_path", "target_partition", "target_path",
+})
+
+
+def _compact_edge(record: dict) -> dict:
+    if not EDGE_STORED_FIELDS <= set(record):
+        raise ValueError("L5 edge lacks required evidence fields")
+    return {field: record[field] for field in EDGE_STORED_FIELDS}
+
+
+def _split_edge_key(key: str) -> tuple[str, str]:
+    if not isinstance(key, str) or KEY_SEPARATOR not in key:
+        raise ValueError("Invalid L5 edge key")
+    partition, identifier = key.rsplit(KEY_SEPARATOR, 1)
+    if not partition or not identifier:
+        raise ValueError("Invalid L5 edge key identity")
+    return partition, identifier
 
 
 def _key_range(prefix: str) -> tuple[str, str]:
@@ -703,15 +738,15 @@ class GraphSpool:
         self._structure = structure
         self._written = False
 
-    def write_to(self, stream) -> dict:
+    def write_to(self, stream, *, compress: bool = False) -> dict:
         from .cold_codec_v2 import _PagedTreeWriter, _uint
         if self._written:
             raise ValueError("L5 graph spool cannot be written twice")
         connection = self._connection
-        nodes = _PagedTreeWriter(stream, NODE_KIND)
-        partitions = _PagedTreeWriter(stream, PARTITION_KIND)
-        outgoing = _PagedTreeWriter(stream, OUTGOING_KIND)
-        incoming = _PagedTreeWriter(stream, INCOMING_KIND)
+        nodes = _PagedTreeWriter(stream, NODE_KIND, compress=compress)
+        partitions = _PagedTreeWriter(stream, PARTITION_KIND, compress=compress)
+        outgoing = _PagedTreeWriter(stream, OUTGOING_KIND, compress=compress)
+        incoming = _PagedTreeWriter(stream, INCOMING_KIND, compress=compress)
         node_count = 0
         for identifier, path, type_, partition in connection.execute(
             "SELECT id, path, type, partition FROM nodes ORDER BY id COLLATE BINARY",
@@ -744,14 +779,15 @@ class GraphSpool:
             "SELECT source_key, record FROM edges ORDER BY source_key COLLATE BINARY",
         ):
             record = json.loads(raw)
-            outgoing.add(key, record)
+            outgoing.add(key, _compact_edge(record))
             outgoing_count += 1
             relation_types[record["relation"]] += 1
             resolutions[record["resolution"]] += 1
         for key, raw in connection.execute(
             "SELECT target_key, record FROM edges WHERE target_key IS NOT NULL ORDER BY target_key COLLATE BINARY",
         ):
-            incoming.add(key, json.loads(raw))
+            record = json.loads(raw)
+            incoming.add(key, _compact_edge(record))
             incoming_count += 1
         partial = 0
         for (raw,) in connection.execute("SELECT record FROM coverage"):
@@ -802,7 +838,7 @@ class GraphSpool:
 
 def validate_descriptor(reader, descriptor: object) -> dict:
     if not isinstance(descriptor, dict):
-        raise ValueError("Invalid L5/3 graph descriptor")
+        raise ValueError("Invalid L5 graph descriptor")
     required = {
         "schema", "level", "partitioned", "partitioner_version", "decoder_min",
         "structure_schema", "analyzer_version", "source_inventory_sha256", "source_files",
@@ -810,25 +846,36 @@ def validate_descriptor(reader, descriptor: object) -> dict:
         "completeness", "truncated", "partial", "dynamic_coverage", "warning", "limits",
         "identity_model",
     }
-    if set(descriptor) != required or descriptor["schema"] != SCHEMA:
+    if set(descriptor) != required or descriptor["schema"] not in {SCHEMA, REFERENCE_SCHEMA, LEGACY_SCHEMA}:
         raise ValueError("Unsupported L5 graph schema")
+    legacy_storage = descriptor["schema"] == LEGACY_SCHEMA
+    reference_storage = descriptor["schema"] == REFERENCE_SCHEMA
+    expected_decoder = (
+        LEGACY_DECODER_MIN if legacy_storage else
+        REFERENCE_DECODER_MIN if reference_storage else DECODER_MIN
+    )
+    from .cold_codec_v2 import BLOCK_DECODER_MIN
+    supported_roots = (
+        {"0.7.0", "0.8.0"} if legacy_storage else
+        {REFERENCE_DECODER_MIN} if reference_storage else {DECODER_MIN, BLOCK_DECODER_MIN}
+    )
     if (descriptor["level"] != "L5" or descriptor["partitioned"] is not True
             or descriptor["partitioner_version"] != PARTITIONER_VERSION
-            or descriptor["decoder_min"] != DECODER_MIN
+            or descriptor["decoder_min"] != expected_decoder
+            or reader.root.get("decoder_min") not in supported_roots
             or descriptor["structure_schema"] != STRUCTURE_SCHEMA
             or descriptor["analyzer_version"] not in COMPATIBLE_ANALYZER_VERSIONS
             or descriptor["completeness"] != "NOT_GUARANTEED"
             or descriptor["truncated"] is not False
             or type(descriptor["partial"]) is not bool):
-        raise ValueError("Unsupported L5/3 graph metadata")
+        raise ValueError("Unsupported L5 graph metadata")
     structure = reader.root.get("structure_index")
     if not isinstance(structure, dict) or structure.get("source_inventory_sha256") != descriptor["source_inventory_sha256"]:
         raise ValueError("L5 graph and L4 structure inventory differ")
     if structure.get("analyzer_version") != descriptor["analyzer_version"]:
         raise ValueError("L5 graph and L4 structure analyzer versions differ")
     from .cold_codec_v2 import _check_ref
-    for field, kind in (("node_index", NODE_KIND), ("partition_index", PARTITION_KIND),
-                        ("outgoing_index", OUTGOING_KIND), ("incoming_index", INCOMING_KIND)):
+    for field in ("node_index", "partition_index", "outgoing_index", "incoming_index"):
         ref = descriptor[field]
         if ref is not None:
             _check_ref(ref)
@@ -848,24 +895,49 @@ def validate_descriptor(reader, descriptor: object) -> dict:
 
 
 class GraphReader:
-    """Selective verified navigation over L5/3 Merkle trees."""
+    """Selective verified navigation over legacy and compact L5 Merkle trees."""
 
     def __init__(self, reader) -> None:
         self.reader = reader
         self.descriptor = validate_descriptor(reader, reader.root.get("graph_index"))
+        self.legacy_storage = self.descriptor["schema"] == LEGACY_SCHEMA
+        self.reference_storage = self.descriptor["schema"] == REFERENCE_SCHEMA
+        self.node_kind = LEGACY_NODE_KIND if self.legacy_storage else NODE_KIND
+        self.partition_kind = LEGACY_PARTITION_KIND if self.legacy_storage else PARTITION_KIND
+        self.outgoing_kind = LEGACY_OUTGOING_KIND if self.legacy_storage else OUTGOING_KIND
+        self.incoming_kind = (
+            LEGACY_INCOMING_KIND if self.legacy_storage else
+            REFERENCE_INCOMING_KIND if self.reference_storage else INCOMING_KIND
+        )
         self.scanned_edges = 0
+        self._node_cache = OrderedDict()
+        self._node_cache_bytes = 0
 
     def _node(self, identifier: str) -> dict:
-        value = self.reader._find(self.descriptor["node_index"], NODE_KIND, identifier)
+        cached = self._node_cache.get(identifier)
+        if cached is not None:
+            self._node_cache.move_to_end(identifier)
+            return cached[0]
+        value = self.reader._find(self.descriptor["node_index"], self.node_kind, identifier)
         if not isinstance(value, dict) or set(value) != {"path", "type", "partition"}:
             raise ValueError("L5 node locator not found or invalid")
         if value["type"] not in ("file", "symbol"):
             raise ValueError("Invalid L5 node type")
-        partition = self.reader._find(self.descriptor["partition_index"], PARTITION_KIND, value["partition"])
+        partition = self.reader._find(self.descriptor["partition_index"], self.partition_kind, value["partition"])
         if not isinstance(partition, dict) or partition.get("path") != value["path"]:
             raise ValueError("L5 node partition association mismatch")
         if value["type"] == "file" and identifier != file_node_id(value["path"]):
             raise ValueError("L5 file node identity mismatch")
+        cost = len(_canonical(value)) + len(_canonical(partition))
+        if 0 < MAX_NODE_CACHE_ENTRIES and cost <= MAX_NODE_CACHE_BYTES:
+            while self._node_cache and (
+                len(self._node_cache) >= MAX_NODE_CACHE_ENTRIES
+                or self._node_cache_bytes + cost > MAX_NODE_CACHE_BYTES
+            ):
+                _key, (_value, previous_cost) = self._node_cache.popitem(last=False)
+                self._node_cache_bytes -= previous_cost
+            self._node_cache[identifier] = (value, cost)
+            self._node_cache_bytes += cost
         return value
 
     def node_summary(self, identifier: str) -> dict:
@@ -919,39 +991,75 @@ class GraphReader:
         return [self.node_summary(identifier) for identifier in identifiers]
 
     def _validate_edge(self, record: object, key: str, direction: str) -> dict:
-        required = {
-            "id", "source", "target", "relation", "path", "line", "column", "detection",
-            "resolution", "details", "source_partition", "source_path", "target_partition", "target_path",
-        }
-        if not isinstance(record, dict) or set(record) != required:
-            raise ValueError("Invalid L5/3 edge schema")
+        required = EDGE_STORED_FIELDS | EDGE_DERIVED_FIELDS
+        if self.legacy_storage:
+            if not isinstance(record, dict) or set(record) != required:
+                raise ValueError("Invalid L5/3 edge schema")
+        else:
+            if direction == "incoming" and self.reference_storage:
+                if not isinstance(record, str):
+                    raise ValueError("Invalid compact L5/4 incoming edge reference")
+                outgoing_key = record
+                stored = self.reader._find(
+                    self.descriptor["outgoing_index"], self.outgoing_kind, outgoing_key,
+                )
+                source_partition, identifier = _split_edge_key(outgoing_key)
+            else:
+                stored = record
+                if direction == "incoming":
+                    _target_partition, identifier = _split_edge_key(key)
+                    source_partition = None
+                else:
+                    source_partition, identifier = _split_edge_key(key)
+            if not isinstance(stored, dict) or set(stored) != EDGE_STORED_FIELDS:
+                raise ValueError("Invalid compact L5/4 or L5/5 edge schema")
+            record = dict(stored)
+            record["id"] = identifier
+            record["source_partition"] = source_partition
+            source = self._node(record["source"])
+            if source_partition is None:
+                record["source_partition"] = source["partition"]
+            elif source["partition"] != source_partition:
+                raise ValueError("Compact L5 edge source partition mismatch")
+            record["source_path"] = source["path"]
+            record["path"] = source["path"]
+            if record["target"] is None:
+                record["target_partition"] = None
+                record["target_path"] = None
+            else:
+                target = self._node(record["target"])
+                record["target_partition"] = target["partition"]
+                record["target_path"] = target["path"]
+            if set(record) != required:
+                raise ValueError("Invalid reconstructed compact L5 edge schema")
         if record["relation"] not in RELATION_TYPES or record["resolution"] not in RESOLUTION_STATES:
-            raise ValueError("Invalid L5/3 edge relation")
+            raise ValueError("Invalid L5 edge relation")
         identity = {field: value for field, value in record.items()
                     if field not in {"source_partition", "source_path", "target_partition", "target_path"}}
         if legacy._edge_id(identity) != record["id"]:
-            raise ValueError("L5/3 edge identity mismatch")
-        source = self._node(record["source"])
-        if source["partition"] != record["source_partition"] or source["path"] != record["source_path"]:
-            raise ValueError("L5/3 edge source locator mismatch")
+            raise ValueError("L5 edge identity mismatch")
+        if self.legacy_storage:
+            source = self._node(record["source"])
+            if source["partition"] != record["source_partition"] or source["path"] != record["source_path"]:
+                raise ValueError("L5/3 edge source locator mismatch")
+            if record["target"] is not None:
+                target = self._node(record["target"])
+                if target["partition"] != record["target_partition"] or target["path"] != record["target_path"]:
+                    raise ValueError("L5/3 edge target locator mismatch")
         if record["path"] != record["source_path"]:
-            raise ValueError("L5/3 edge evidence path mismatch")
+            raise ValueError("L5 edge evidence path mismatch")
         if record["target"] is None:
             if record["target_partition"] is not None or record["target_path"] is not None:
                 raise ValueError("Unresolved L5 edge has a target locator")
-        else:
-            target = self._node(record["target"])
-            if target["partition"] != record["target_partition"] or target["path"] != record["target_path"]:
-                raise ValueError("L5/3 edge target locator mismatch")
         partition = record["source_partition"] if direction == "outgoing" else record["target_partition"]
         if partition is None or key != _edge_key(partition, record["id"]):
-            raise ValueError("L5/3 edge direction key mismatch")
+            raise ValueError("L5 edge direction key mismatch")
         return record
 
     def iter_partition_edges(self, partition: str, direction: str) -> Iterator[dict]:
         if direction not in ("outgoing", "incoming"):
             raise ValueError("Invalid graph direction")
-        kind = OUTGOING_KIND if direction == "outgoing" else INCOMING_KIND
+        kind = self.outgoing_kind if direction == "outgoing" else self.incoming_kind
         ref = self.descriptor["outgoing_index" if direction == "outgoing" else "incoming_index"]
         first, last = _key_range(partition + KEY_SEPARATOR)
         for key, raw in self.reader._iter_range(ref, kind, first, last):
@@ -981,9 +1089,9 @@ class GraphReader:
     def partitions(self, path: str | None = None) -> Iterator[dict]:
         ref = self.descriptor["partition_index"]
         if path is None:
-            records = self.reader._iter_tree(ref, PARTITION_KIND)
+            records = self.reader._iter_tree(ref, self.partition_kind)
         else:
-            records = self.reader._iter_range(ref, PARTITION_KIND, path + RANGE_SEPARATOR, path + RANGE_SEPARATOR + MAX_KEY_SUFFIX)
+            records = self.reader._iter_range(ref, self.partition_kind, path + RANGE_SEPARATOR, path + RANGE_SEPARATOR + MAX_KEY_SUFFIX)
         for key, record in records:
             if not isinstance(record, dict) or record.get("schema") != PARTITION_SCHEMA:
                 raise ValueError("Invalid L5/3 partition record")
@@ -1120,15 +1228,15 @@ def graph_navigation_cold2(stream, operation: str, query: str, *, path: str | No
 def verify_graph(reader) -> dict:
     graph = GraphReader(reader)
     nodes = partitions = outgoing = incoming = 0
-    for identifier, locator in graph.reader._iter_tree(graph.descriptor["node_index"], NODE_KIND):
+    for identifier, locator in graph.reader._iter_tree(graph.descriptor["node_index"], graph.node_kind):
         graph._node(identifier)
         nodes += 1
-    for key, record in graph.reader._iter_tree(graph.descriptor["partition_index"], PARTITION_KIND):
+    for key, record in graph.reader._iter_tree(graph.descriptor["partition_index"], graph.partition_kind):
         if _partition_key(record["path"], record["byte_index"], record["symbol_slice"]) != key:
             raise ValueError("L5 partition verification failed")
         partitions += 1
-    for direction, kind, field in (("outgoing", OUTGOING_KIND, "outgoing_index"),
-                                   ("incoming", INCOMING_KIND, "incoming_index")):
+    for direction, kind, field in (("outgoing", graph.outgoing_kind, "outgoing_index"),
+                                   ("incoming", graph.incoming_kind, "incoming_index")):
         for key, raw in graph.reader._iter_tree(graph.descriptor[field], kind):
             graph._validate_edge(raw, key, direction)
             if direction == "outgoing":
@@ -1140,6 +1248,6 @@ def verify_graph(reader) -> dict:
         coverage["nodes"], coverage["partitions"], coverage["relations"], coverage["incoming_projections"],
     ):
         raise ValueError("L5 graph coverage totals differ from verified trees")
-    return {"schema": SCHEMA, "nodes": nodes, "partitions": partitions,
+    return {"schema": graph.descriptor["schema"], "nodes": nodes, "partitions": partitions,
             "relations": outgoing, "incoming_projections": incoming,
             "integrity": "VERIFIED", "completeness": "NOT_GUARANTEED"}

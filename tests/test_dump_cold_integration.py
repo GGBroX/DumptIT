@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -367,6 +368,28 @@ class ColdIntegrationTests(unittest.TestCase):
             _write_archive(archive, {"a.txt": b"a\n"})
             with self.assertRaisesRegex(ValueError, "structured Import/Diff reader"):
                 e.read_dump_text(archive)
+
+
+class ReconstructTargetTests(unittest.TestCase):
+    def _app(self, names, active, project_dir):
+        app = object.__new__(e.DumpItApp)
+        app._get_profile_names = lambda: names
+        app._active_profile = active
+        app.project_dir = _Var(project_dir)
+        return app
+
+    def test_active_profile_proposes_its_current_project_folder(self):
+        app = self._app(["First", "Second"], "second", "/tmp/second-project")
+        self.assertEqual(
+            app._reconstruct_target_for_active_profile(),
+            os.path.normpath("/tmp/second-project"),
+        )
+
+    def test_missing_or_invalid_profile_leaves_target_empty(self):
+        for names, active in (([], "Default"), (["First"], "Missing"), (["First"], "")):
+            with self.subTest(names=names, active=active):
+                app = self._app(names, active, "/tmp/must-not-be-used")
+                self.assertEqual(app._reconstruct_target_for_active_profile(), "")
 
 
 if __name__ == "__main__":

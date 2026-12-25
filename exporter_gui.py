@@ -46,12 +46,12 @@ DIFF_TEMP_HTML_SUFFIX = ".html"
 TIMESTAMP_FORMAT = "%Y-%m-%d_%H%M%S"
 TIMESTAMP_STEM_RE = re.compile(r"^(?P<base>.+)_\d{4}-\d{2}-\d{2}_\d{6}$")
 COLD_TIMESTAMP_LEVEL_RE = re.compile(
-    r"^(?P<base>.+)_(?P<ts>\d{4}-\d{2}-\d{2}_\d{6})_(?P<level>L[3-6])$", re.IGNORECASE
+    r"^(?P<base>.+)_(?P<ts>\d{4}-\d{2}-\d{2}_\d{6})_(?P<level>L[3-6]|ONE|TWO)$", re.IGNORECASE
 )
 COLD_LEVEL_TIMESTAMP_RE = re.compile(
-    r"^(?P<base>.+)_(?P<level>L[3-6])_(?P<ts>\d{4}-\d{2}-\d{2}_\d{6})$", re.IGNORECASE
+    r"^(?P<base>.+)_(?P<level>L[3-6]|ONE|TWO)_(?P<ts>\d{4}-\d{2}-\d{2}_\d{6})$", re.IGNORECASE
 )
-COLD_LEVEL_SUFFIX_RE = re.compile(r"^(?P<base>.+)_(?P<level>L[3-6])$", re.IGNORECASE)
+COLD_LEVEL_SUFFIX_RE = re.compile(r"^(?P<base>.+)_(?P<level>L[3-6]|ONE|TWO)$", re.IGNORECASE)
 DEFAULT_TIMESTAMP_KEEP_OLD = "10"
 
 EXPORT_FORMAT_STANDARD = "standard"
@@ -70,23 +70,7 @@ EXPORT_COMPRESSION_VALUES = (
     EXPORT_COMPRESSION_COLD,
 )
 LEGACY_EXPORT_COMPRESSION_VALUES = EXPORT_COMPRESSION_VALUES + (EXPORT_COMPRESSION_DUMP,)
-# Only expose levels with a complete export and navigation path.
-COLD_LEVEL_OPTIONS = (
-    "L3 — Selective Navigation & Token Budget",
-    "L4 — Structural Indexing",
-    "L5 — Indexed Code Intelligence & Context Retrieval",
-)
-DEFAULT_COLD_LEVEL = "L5"
-
-
-def normalize_cold_level(value: str) -> str:
-    from dumpit_tool.cold_levels import normalize_level
-    requested = str(value or DEFAULT_COLD_LEVEL).split()[0].upper()
-    # Profiles saved before consolidation remain usable, without exporting L6.
-    if requested == "L6":
-        return "L5"
-    return normalize_level(requested)
-
+# COLD has one archive format, with its decoder embedded in every .cold file.
 DEFAULT_EXPORT_COMPRESSION = EXPORT_COMPRESSION_NONE
 DEFAULT_ZIP_LEVEL = "6"
 MAX_DUMP_DECOMPRESSED_BYTES = 1024 * 1024 * 1024
@@ -293,129 +277,89 @@ def cold_decoder_sidecar_path(out_path: Path) -> Path:
     return out_path.with_name(f"{out_path.name}.decoder.txt")
 
 
-def _write_cold_dump_atomic(
-    out_path: Path, files: dict[str, object], *, cold_level: str | None = None,
+def _optimize_oversize_cold_l5(
+    temporary: Path, *, observer: xrt.ExportObserver,
+) -> dict[str, object] | None:
+    """Optimize an oversize temporary L5 archive without publishing it directly."""
+    original_bytes = temporary.stat().st_size
+    if original_bytes <= COLD_L5_MAX_ARCHIVE_BYTES:
+        return None
+    from dumpit_tool.cold_block_optimizer import optimize_cold2_file
+    optimized: Path | None = None
+    observer.checkpoint()
+    observer.phase_started("l5_block_optimization", total_units=1, unit_name="state")
+    try:
+        with observer.measure("l5_block_optimization_ns"):
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=temporary.parent, prefix=f".{temporary.name}.optimized.",
+                suffix=".tmp", delete=False,
+            ) as handle:
+                optimized = Path(handle.name)
+            report = optimize_cold2_file(temporary, optimized, observer=observer)
+        optimized_bytes = optimized.stat().st_size
+        if optimized_bytes != report["output_bytes"]:
+            raise ValueError("L5 optimizer report differs from the optimized output size")
+        if optimized_bytes > COLD_L5_MAX_ARCHIVE_BYTES:
+            raise ValueError(
+                f"L5 archive exceeds {COLD_L5_MAX_ARCHIVE_BYTES} bytes after "
+                f"lossless optimization: {optimized_bytes}"
+            )
+        observer.set_metric("archive_bytes_before_optimization", original_bytes)
+        observer.set_metric("archive_bytes", optimized_bytes)
+        observer.set_metric("l5_optimization_reduction_bytes", original_bytes - optimized_bytes)
+        observer.set_metric("l5_metadata_block_count", report["blocks"])
+        observer.checkpoint()
+        os.replace(optimized, temporary)
+        optimized = None
+        observer.phase_completed("l5_block_optimization", 1, 1, "state")
+        return report
+    finally:
+        if optimized is not None:
+            optimized.unlink(missing_ok=True)
+
+
+def _write_cold_one_atomic(
+    out_path: Path, files: dict[str, object], *,
     observer: xrt.ExportObserver | None = None,
 ) -> None:
-    """Publish legacy COLD/1 or COLD/2 L3/L4/L5 atomically."""
+    """Publish the single self-decoding COLD archive atomically."""
+    from dumpit_tool.cold_one import pack_sources
+    from dumpit_tool.cold_levels import is_cold_metadata_path
     observer = observer or xrt.ExportObserver()
-    observer.checkpoint()
-    observer.set_metric("source_file_count", len(files))
-    observer.set_metric("source_total_bytes", sum(
-        len(data) if isinstance(data, bytes) else data.stat().st_size
-        if isinstance(data, Path) else data.size for data in files.values()
-    ))
+    for name in files:
+        if is_cold_metadata_path(name):
+            raise ValueError(f"Reserved COLD path conflicts with project source: {name}")
     ensure_parent_dir(out_path)
     temporary: Path | None = None
-    structure_spool = None
-    graph_spool = None
-    context_spool = None
+    observer.phase_started("cold_blocks", len(files), "files")
     try:
-        with tempfile.NamedTemporaryFile(mode="wb", dir=out_path.parent,
-                                         prefix=f".{out_path.name}.", suffix=".tmp",
-                                         delete=False) as handle:
+        with tempfile.NamedTemporaryFile(
+            mode="w+b", dir=out_path.parent,
+            prefix=f".{out_path.name}.", suffix=".tmp", delete=False,
+        ) as handle:
             temporary = Path(handle.name)
-            archive_files: dict[str, object] = dict(files)
-            level = normalize_cold_level(cold_level) if cold_level is not None else None
-            instructions = b""
-            if level is not None:
-                from dumpit_tool.cold_levels import is_cold_metadata_path
-                for index, source_path in enumerate(files, 1):
-                    observer.checkpoint()
-                    if is_cold_metadata_path(source_path):
-                        raise ValueError(
-                            f"Reserved COLD path conflicts with project source: {source_path}"
-                        )
-                    if index % 256 == 0:
-                        observer.progress("source_discovery", index, len(files), "files", source_path)
-
-                if level in {"L4", "L5"}:
-                    from dumpit_tool.cold_structure_v2 import build_structure_spool
-                    with observer.measure("l4_structural_index_ns"):
-                        structure_spool = build_structure_spool(files, observer=observer)
-                if level == "L5":
-                    from dumpit_tool.cold_graph_v2 import build_graph_spool
-                    with observer.measure("l5_dependency_graph_ns"):
-                        graph_spool = build_graph_spool(
-                            files, structure_spool, observer=observer,
-                        )
-                    from dumpit_tool.cold_context_v2 import build_context_spool
-                    with observer.measure("l5_context_index_ns"):
-                        context_spool = build_context_spool(
-                            files, structure_spool, graph_spool, observer=observer,
-                        )
-                    posting_count, distinct_terms = context_spool._connection.execute(
-                        "SELECT COUNT(*), COUNT(DISTINCT term) FROM postings"
-                    ).fetchone()
-                    observer.set_metric("posting_count", int(posting_count))
-                    observer.set_metric("distinct_term_count", int(distinct_terms))
-                    relation_count = graph_spool._connection.execute(
-                        "SELECT COUNT(*) FROM edges"
-                    ).fetchone()[0]
-                    observer.set_metric("dependency_relation_count", int(relation_count))
-
-                note = (
-                    "Precomputed L5 context index supports indexed retrieval, "
-                    "dependency expansion, source integrity, bounded budgets and continuation. "
-                    "Original sources remain authoritative."
-                    if level == "L5" else
-                    "Structural index is partial; original payloads are authoritative."
-                    if level == "L4" else
-                    "Streaming source storage and selective navigation."
-                )
-                instructions = f"DUMP-COLD/2 | {level} | {note}\n".encode("utf-8")
-
             with observer.measure("archive_serialization_ns"):
-                if level is None:
-                    write_report = write_cold(
-                        archive_files, handle, method="zlib", observer=observer,
-                    )
-                else:
-                    from dumpit_tool.cold_codec_v2 import write_cold2
-                    write_report = write_cold2(
-                        archive_files, handle, method="zlib", level=level,
-                        instructions=instructions, observer=observer,
-                        structure=structure_spool, graph=graph_spool, context=context_spool,
-                    )
-            observer.set_metric("archive_bytes", write_report["archive_bytes"])
-            observer.set_metric("archive_segment_count", write_report["segments"])
+                report = pack_sources(files, handle, observer=observer)
+        observer.set_metric("archive_bytes", report["archive_bytes"])
+        observer.set_metric("source_file_count", report["files"])
+        observer.set_metric("source_total_bytes", report["raw_bytes"])
+        observer.set_metric("archive_segment_count", report["blocks"])
+        observer.set_metric("cold_reference_base_bytes", report["one_bytes"])
+        observer.set_metric("cold_line_anchors", report["line_anchors"])
+        observer.phase_completed("cold_blocks", len(files), len(files), "files")
         observer.phase_started("publication", total_units=1, unit_name="state")
-        if level is not None:
-            # The universal sidecar remains compatible with the previous archive
-            # if cancellation or I/O failure prevents the subsequent archive commit.
-            export_cold_decoder_bundle(
-                cold_decoder_sidecar_path(out_path), cold_level=level,
-            )
         _commit_atomic_output(temporary, out_path, observer)
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-        if context_spool is not None:
-            context_spool.close()
-        if graph_spool is not None:
-            graph_spool.close()
-        if structure_spool is not None:
-            structure_spool.close()
 
 
-def export_cold_decoder_bundle(out_path: Path, *, cold_level: str | None = None) -> None:
-    """Export the universal COLD/1 and COLD/2 L3/L4/L5 standalone decoder."""
-    from dumpit_tool.cold_decoder_text import DECODER_TEXT
-
-    if cold_level is not None:
-        normalize_cold_level(cold_level)
-    ensure_parent_dir(out_path)
-    temporary: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
-                                         dir=out_path.parent, prefix=f".{out_path.name}.",
-                                         suffix=".tmp", delete=False) as handle:
-            temporary = Path(handle.name)
-            handle.write(DECODER_TEXT)
-        os.replace(temporary, out_path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+def _write_cold_dump_atomic(
+    out_path: Path, files: dict[str, object], *,
+    observer: xrt.ExportObserver | None = None,
+) -> None:
+    """Single COLD writer; no levels, legacy output or decoder sidecars."""
+    _write_cold_one_atomic(out_path, files, observer=observer)
 
 
 def _read_dump_archive_bytes(path: Path) -> bytes | None:
@@ -436,21 +380,35 @@ def _read_readable_files(path: Path) -> dict[str, bytes] | None:
     return decode_readable(payload) if payload is not None else None
 
 
+class _ColdOneReaderBridge:
+    """Expose the existing COLD streaming interface for Import and Diff."""
+
+    def __init__(self, source):
+        self.source = source
+
+    def files(self):
+        for path, meta in self.source.files.items():
+            yield path, meta["size"], meta["sha256"]
+
+    def iter_file(self, path):
+        yield from self.source.iter_file(path)
+
+
 def _read_cold_files(path: Path) -> dict[str, bytes] | None:
-    """Fully validate and decode COLD/1 without writing extracted files."""
+    """Read only the unified COLD archive; legacy variants are unsupported."""
     suffix = _dump_envelope_suffix(path)
     if suffix not in ("", ".cold"):
         return None
     with path.open("rb") as stream:
-        prefix = stream.read(len(DUMP_COLD_MAGIC))
-        if prefix not in (DUMP_COLD_MAGIC, b"DUMP-COLD/2\n"):
-            if suffix == ".cold":
-                raise ValueError(f"Invalid or corrupted COLD dump: {path}")
-            return None
-        stream.seek(0)
-        from dumpit_tool.cold_levels import is_cold_metadata_path
-        decoded = decode_cold(stream)
-        return {path: data for path, data in decoded.items() if not is_cold_metadata_path(path)}
+        prefix = stream.read(4)
+    if prefix != b"PK\x03\x04":
+        if suffix == ".cold":
+            raise ValueError(f"Invalid or unsupported COLD archive: {path}")
+        return None
+    from dumpit_tool.cold_one import Reader
+    with Reader(path) as reader:
+        reader.verify_all()
+        return {name: b"".join(reader.iter_file(name)) for name in reader.files}
 
 
 COLD_STREAM_RESIDENT_BYTES = 8 * 1024 * 1024
@@ -458,25 +416,23 @@ COLD_STREAM_COPY_BYTES = 1024 * 1024
 
 
 def _open_verified_cold_stream(path: Path) -> tuple | None:
-    """Fully verify COLD, then return its stream and selective chunk reader."""
+    """Verify unified COLD before selective Import/Diff access."""
     suffix = _dump_envelope_suffix(path)
     if suffix not in ("", ".cold"):
         return None
-    stream = path.open("rb")
+    with path.open("rb") as stream:
+        prefix = stream.read(4)
+    if prefix != b"PK\x03\x04":
+        if suffix == ".cold":
+            raise ValueError(f"Invalid or unsupported COLD archive: {path}")
+        return None
+    from dumpit_tool.cold_one import Reader
+    source = Reader(path)
     try:
-        prefix = stream.read(len(DUMP_COLD_MAGIC))
-        if prefix not in (DUMP_COLD_MAGIC, b"DUMP-COLD/2\n"):
-            if suffix == ".cold":
-                raise ValueError(f"Invalid or corrupted COLD dump: {path}")
-            stream.close()
-            return None
-        from dumpit_tool.cold_codec import StreamReader, verify_cold
-        stream.seek(0)
-        verify_cold(stream)
-        stream.seek(0)
-        return stream, StreamReader(stream)
+        source.verify_all()
+        return source, _ColdOneReaderBridge(source)
     except BaseException:
-        stream.close()
+        source.close()
         raise
 
 
@@ -3475,7 +3431,6 @@ def resolve_export_output_path(
     export_format: str = DEFAULT_EXPORT_FORMAT,
     compression: str = DEFAULT_EXPORT_COMPRESSION,
     cold_keep_extension: bool = False,
-    cold_level: str | None = None,
 ) -> Path:
     raw_output_file = normalize_ui_path(raw_output_file or "")
     base_path = Path(raw_output_file).resolve() if raw_output_file else build_default_output(root, False)
@@ -3496,9 +3451,6 @@ def resolve_export_output_path(
     base_path = apply_export_format_output_suffix(base_path, export_format)
     if add_timestamp:
         base_path = add_timestamp_to_output_path(base_path)
-    if compression == EXPORT_COMPRESSION_COLD:
-        level = normalize_cold_level(cold_level or DEFAULT_COLD_LEVEL)
-        base_path = base_path.with_name(f"{base_path.stem}_{level}{base_path.suffix}")
     if compression == EXPORT_COMPRESSION_COLD and cold_keep_extension:
         return base_path
     return apply_export_compression_suffix(base_path, compression)
@@ -3889,7 +3841,6 @@ def export_to_file(
     compression: str = DEFAULT_EXPORT_COMPRESSION,
     zip_level: int = int(DEFAULT_ZIP_LEVEL),
     cold_keep_extension: bool = False,
-    cold_level: str | None = None,
     *,
     progress_callback: Callable[[xrt.ExportProgressEvent], None] | None = None,
     cancel_token: threading.Event | None = None,
@@ -3924,8 +3875,6 @@ def export_to_file(
     else:
         exclude_files = set(exclude_files)
         exclude_files.add(canon_path(out_path))
-    if compression == EXPORT_COMPRESSION_COLD:
-        exclude_files.add(canon_path(cold_decoder_sidecar_path(out_path)))
     if compression in (EXPORT_COMPRESSION_DUMP, EXPORT_COMPRESSION_COLD):
         # Original bytes preserve encoding and byte-identical round-trip.
         observer.phase_started("source_discovery", unit_name="entries")
@@ -3958,9 +3907,7 @@ def export_to_file(
         ))
         observer.phase_completed("source_loading", len(paths), len(paths), "files")
         if compression == EXPORT_COMPRESSION_COLD:
-            _write_cold_dump_atomic(
-                out_path, content_by_path, cold_level=cold_level, observer=observer,
-            )
+            _write_cold_dump_atomic(out_path, content_by_path, observer=observer)
         else:
             with observer.measure("readable_encoding_ns"):
                 encoded = encode_readable(content_by_path)
@@ -4019,7 +3966,6 @@ def _execute_export_job(
         compression=job.compression,
         zip_level=job.zip_level,
         cold_keep_extension=job.keep_original_extension,
-        cold_level=job.cold_level,
         observer=observer,
     )
     # Publication has committed at this point. Cancellation cannot revoke it,
@@ -5088,7 +5034,6 @@ class DumpItApp(tk.Tk):
         self.export_format = tk.StringVar(value=DEFAULT_EXPORT_FORMAT)
         self.export_compression = tk.StringVar(value=DEFAULT_EXPORT_COMPRESSION)
         self.cold_keep_extension = tk.BooleanVar(value=False)
-        self.cold_level = tk.StringVar(value=DEFAULT_COLD_LEVEL)
         self.zip_level = tk.StringVar(value=DEFAULT_ZIP_LEVEL)
         self.output_file = tk.StringVar(value="")
 
@@ -5446,6 +5391,9 @@ class DumpItApp(tk.Tk):
                   font=("Segoe UI", 11)).pack(side="left", padx=12)
         ttk.Button(bar, text="Save", command=self._save_config).pack(side="right")
         ttk.Button(bar, text="Log", command=self._show_diagnostics).pack(side="right", padx=(0, 6))
+        ttk.Button(bar, text="Reconstruct", command=self._show_reconstruct_dialog).pack(
+            side="right", padx=(0, 6),
+        )
         tabs = ttk.Frame(parent)
         tabs.pack(fill="x")
         self._tabs_canvas = tk.Canvas(tabs, height=34, highlightthickness=0,
@@ -5744,6 +5692,32 @@ class DumpItApp(tk.Tk):
         window.wait_visibility()
         window.grab_set()
 
+    def _reconstruct_target_for_active_profile(self) -> str:
+        names = self._get_profile_names()
+        active = self._active_profile.strip()
+        if not names or not active:
+            return ""
+        if active.casefold() not in {name.casefold() for name in names}:
+            return ""
+        return normalize_ui_path(self.project_dir.get())
+
+    def _show_reconstruct_dialog(self) -> None:
+        self.import_target_dir.set(self._reconstruct_target_for_active_profile())
+        window = tk.Toplevel(self)
+        window.title("DumpIt: Reconstruct Dump")
+        window.transient(self)
+        window.geometry("900x480")
+        window.minsize(760, 400)
+        window.configure(bg=self._theme_colors["bg"])
+        panel = ttk.Frame(window, padding=8)
+        panel.pack(fill="both", expand=True)
+        actions = ttk.Frame(panel)
+        actions.pack(fill="x", side="bottom", pady=(6, 0))
+        ttk.Button(actions, text="Close", command=window.destroy).pack(side="right")
+        self._build_import_tab(panel, {"padx": 4, "pady": 2})
+        window.wait_visibility()
+        window.grab_set()
+
     def _build_export_tab(self, parent: ttk.Frame, pad: dict) -> None:
         title = ttk.Label(parent, text="▾ EXPORT", style="Export.TLabelframe.Label", cursor="hand2")
         title.pack(fill="x")
@@ -5771,34 +5745,17 @@ class DumpItApp(tk.Tk):
             ("Export format", self.export_compression, EXPORT_COMPRESSION_VALUES, 8),
             ("Format", self.export_format, EXPORT_FORMAT_VALUES, 9),
             ("ZIP level", self.zip_level, tuple(str(i) for i in range(10)), 3),
-            ("COLD level", self.cold_level, COLD_LEVEL_OPTIONS, 5),
         )):
             holder = ttk.Frame(selectors)
             holder.grid(row=0, column=column, sticky="nw", padx=3)
             ttk.Label(holder, text=label).pack(anchor="w")
-            if label == "COLD level":
-                # A native popup menu is sized independently from the compact control.
-                # Tk handles screen-edge positioning, keyboard navigation, Esc and outside clicks.
-                selector = ttk.Menubutton(holder, textvariable=variable, width=width,
-                                          direction="below")
-                popup = tk.Menu(selector, tearoff=False)
-                for option in COLD_LEVEL_OPTIONS:
-                    popup.add_command(label=option,
-                                      command=lambda value=option: self.cold_level.set(
-                                          normalize_cold_level(value)))
-                selector.configure(menu=popup)
-                self._cold_level_popup = popup
-            else:
-                selector = ttk.Combobox(holder, textvariable=variable, values=values,
-                                        state="readonly", width=width)
+            selector = ttk.Combobox(holder, textvariable=variable, values=values,
+                                    state="readonly", width=width)
             selector.pack(anchor="w", pady=(2, 0))
             if label == "Format":
                 self._export_format_control = holder
             elif label == "ZIP level":
                 self._zip_level_control = holder
-            elif label == "COLD level":
-                self._cold_level_control = holder
-                self._cold_level_selector = selector
         self.export_compression.trace_add("write", lambda *_args: self._sync_export_compression_ui())
 
         options = ttk.Frame(bottom)
@@ -5819,8 +5776,6 @@ class DumpItApp(tk.Tk):
         self._cold_controls = ttk.Frame(bottom)
         ttk.Checkbutton(self._cold_controls, text="Keep original extension",
                         variable=self.cold_keep_extension).pack(side="left", padx=(3, 12))
-        ttk.Button(self._cold_controls, text="Export decoder…",
-                   command=self._export_cold_decoder).pack(side="left")
 
         # During export the settings are replaced, not extended: APPLY PATCH
         # retains its position even when the application window has fixed height.
@@ -5853,15 +5808,11 @@ class DumpItApp(tk.Tk):
         progress.grid_remove()
         self._sync_export_compression_ui()
 
-    def _on_cold_level_selected(self, _event=None) -> None:
-        self.cold_level.set(normalize_cold_level(self.cold_level.get()))
-
     def _sync_export_compression_ui(self) -> None:
         compression = self.export_compression.get()
         for name, visible in (
             ("_export_format_control", compression != EXPORT_COMPRESSION_COLD),
             ("_zip_level_control", compression == EXPORT_COMPRESSION_ZIP),
-            ("_cold_level_control", compression == EXPORT_COMPRESSION_COLD),
         ):
             holder = getattr(self, name, None)
             if holder is not None:
@@ -5875,23 +5826,6 @@ class DumpItApp(tk.Tk):
                 controls.pack(side="left", padx=(10, 4))
             else:
                 controls.pack_forget()
-
-    def _export_cold_decoder(self) -> None:
-        level = normalize_cold_level(self.cold_level.get())
-        target = filedialog.asksaveasfilename(
-            title="Export COLD decoder",
-            defaultextension=".txt",
-            initialfile=f"DumpIt_COLD_{level}_decoder.txt",
-            filetypes=[("Text decoder", "*.txt")],
-        )
-        if not target:
-            return
-        try:
-            export_cold_decoder_bundle(Path(target), cold_level=level)
-        except Exception as exc:
-            messagebox.showerror("Export decoder", str(exc))
-            return
-        self._log(f"COLD {level} decoder exported -> {target}")
 
     def _toggle_workspace_section(self, section: str, title: ttk.Label, frame: ttk.LabelFrame) -> None:
         self._set_workspace_section_collapsed(section, section not in self._collapsed_workspace_sections)
@@ -6073,7 +6007,6 @@ class DumpItApp(tk.Tk):
                     strict=True,
                 ),
                 cold_keep_extension=self.cold_keep_extension.get(),
-                cold_level=self.cold_level.get(),
             )
             exclude_files = build_output_exclude_files(out_path, self.add_timestamp.get())
             files = collect_files(root, exclude, patterns, self.skip_binary.get(), exclude_files=exclude_files)
@@ -6133,9 +6066,7 @@ class DumpItApp(tk.Tk):
             strict=compression == EXPORT_COMPRESSION_ZIP,
         )
         cold_keep_var = vars(self).get("cold_keep_extension")
-        cold_level_var = vars(self).get("cold_level")
         keep_cold_extension = cold_keep_var.get() if cold_keep_var is not None else False
-        chosen_cold_level = cold_level_var.get() if cold_level_var is not None else DEFAULT_COLD_LEVEL
         out_path = resolve_export_output_path(
             root,
             normalize_ui_path(self.output_file.get().strip()),
@@ -6143,7 +6074,6 @@ class DumpItApp(tk.Tk):
             export_format,
             compression,
             cold_keep_extension=keep_cold_extension,
-            cold_level=chosen_cold_level,
         )
         return xrt.ExportJob(
             job_id=uuid.uuid4().hex,
@@ -6158,8 +6088,7 @@ class DumpItApp(tk.Tk):
             export_format=export_format,
             compression=compression,
             zip_level=zip_level,
-            cold_level=(normalize_cold_level(chosen_cold_level)
-                        if compression == EXPORT_COMPRESSION_COLD else None),
+            cold_level=None,
             add_timestamp=add_timestamp,
             keep_old=keep_old,
             keep_original_extension=keep_cold_extension,
@@ -6174,7 +6103,6 @@ class DumpItApp(tk.Tk):
         section_name = self._sec_ci(self._profile_section(name)) or self._profile_section(name)
         section = self._cp[section_name]
         keep_cold_extension = section.getboolean("cold_keep_extension", fallback=False)
-        cold_level = normalize_cold_level(section.get("cold_level", DEFAULT_COLD_LEVEL))
         return xrt.ExportJob(
             job_id=uuid.uuid4().hex,
             project_root=root,
@@ -6188,7 +6116,7 @@ class DumpItApp(tk.Tk):
             export_format=export_format,
             compression=compression,
             zip_level=zip_level,
-            cold_level=cold_level if compression == EXPORT_COMPRESSION_COLD else None,
+            cold_level=None,
             add_timestamp=add_timestamp,
             keep_old=keep_old,
             keep_original_extension=keep_cold_extension,
@@ -6489,7 +6417,6 @@ class DumpItApp(tk.Tk):
                 "export_format": DEFAULT_EXPORT_FORMAT,
                 "export_compression": DEFAULT_EXPORT_COMPRESSION,
                 "cold_keep_extension": "False",
-                "cold_level": DEFAULT_COLD_LEVEL,
                 "zip_level": DEFAULT_ZIP_LEVEL,
                 "import_dump_file": "",
                 "import_target_dir": "",
@@ -6561,7 +6488,6 @@ class DumpItApp(tk.Tk):
                 "export_format": DEFAULT_EXPORT_FORMAT,
                 "export_compression": DEFAULT_EXPORT_COMPRESSION,
                 "cold_keep_extension": "False",
-                "cold_level": DEFAULT_COLD_LEVEL,
                 "zip_level": DEFAULT_ZIP_LEVEL,
                 "import_dump_file": "",
                 "import_target_dir": "",
@@ -6597,8 +6523,6 @@ class DumpItApp(tk.Tk):
                 compression_var.set(normalize_export_compression(s.get("export_compression", DEFAULT_EXPORT_COMPRESSION)))
             if vars(self).get("cold_keep_extension") is not None:
                 self.cold_keep_extension.set(s.getboolean("cold_keep_extension", fallback=False))
-            if vars(self).get("cold_level") is not None:
-                self.cold_level.set(normalize_cold_level(s.get("cold_level", DEFAULT_COLD_LEVEL)))
             if level_var is not None:
                 level_var.set(str(normalize_zip_level(s.get("zip_level", s.get("xz_level", DEFAULT_ZIP_LEVEL)))))
 
@@ -6655,9 +6579,7 @@ class DumpItApp(tk.Tk):
         self._cp[sec_real]["cold_keep_extension"] = str(
             vars(self)["cold_keep_extension"].get() if "cold_keep_extension" in vars(self) else False
         )
-        self._cp[sec_real]["cold_level"] = normalize_cold_level(
-            vars(self)["cold_level"].get() if "cold_level" in vars(self) else DEFAULT_COLD_LEVEL
-        )
+        self._cp[sec_real].pop("cold_level", None)
         self._cp[sec_real]["zip_level"] = str(normalize_zip_level(
             level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL,
             strict=self._cp[sec_real]["export_compression"] == EXPORT_COMPRESSION_ZIP,
@@ -6838,7 +6760,6 @@ class DumpItApp(tk.Tk):
         self.export_format.set(DEFAULT_EXPORT_FORMAT)
         self.export_compression.set(DEFAULT_EXPORT_COMPRESSION)
         self.cold_keep_extension.set(False)
-        self.cold_level.set(DEFAULT_COLD_LEVEL)
         self.zip_level.set(DEFAULT_ZIP_LEVEL)
         self.output_file.set("")
         self.import_dump_file.set("")
@@ -7960,7 +7881,6 @@ class DumpItApp(tk.Tk):
             compression,
             cold_keep_extension=(vars(self)["cold_keep_extension"].get()
                                  if "cold_keep_extension" in vars(self) else False),
-            cold_level=(vars(self)["cold_level"].get() if "cold_level" in vars(self) else DEFAULT_COLD_LEVEL),
         )
         return root, out_path, patterns, exclude_dirs, self.skip_binary.get(), self.header_full_path.get(), add_timestamp, keep_old
 
@@ -8269,13 +8189,10 @@ class DumpItApp(tk.Tk):
             strict=compression == EXPORT_COMPRESSION_ZIP,
         )
         cold_keep_var = vars(self).get("cold_keep_extension")
-        cold_level_var = vars(self).get("cold_level")
         keep_cold_extension = cold_keep_var.get() if cold_keep_var is not None else False
-        chosen_cold_level = cold_level_var.get() if cold_level_var is not None else DEFAULT_COLD_LEVEL
         out_path = resolve_export_output_path(
             root, out, add_timestamp, export_format, compression,
             cold_keep_extension=keep_cold_extension,
-            cold_level=chosen_cold_level,
         )
         exclude_files = build_output_exclude_files(out_path, add_timestamp)
 
@@ -8292,7 +8209,6 @@ class DumpItApp(tk.Tk):
             compression=compression,
             zip_level=zip_level,
             cold_keep_extension=keep_cold_extension,
-            cold_level=normalize_cold_level(chosen_cold_level) if compression == EXPORT_COMPRESSION_COLD else None,
         )
 
         deleted_old = 0
@@ -8485,7 +8401,6 @@ class DumpItApp(tk.Tk):
         out_path = resolve_export_output_path(
             root, out_str, add_timestamp, export_format, compression,
             cold_keep_extension=s.getboolean("cold_keep_extension", fallback=False),
-            cold_level=s.get("cold_level", DEFAULT_COLD_LEVEL),
         )
 
         return root, out_path, include_patterns, exclude_dirs, skip_binary, header_full_path, add_timestamp, keep_old, export_format
@@ -8666,11 +8581,7 @@ class DumpItApp(tk.Tk):
                     cold_keep_extension=(self._cp[self._sec_ci(self._profile_section(name)) or self._profile_section(name)]
                                          .getboolean("cold_keep_extension", fallback=False)
                                          if vars(self).get("_cp") is not None else False),
-                    cold_level=(normalize_cold_level(self._cp[
-                        self._sec_ci(self._profile_section(name)) or self._profile_section(name)
-                    ].get("cold_level", DEFAULT_COLD_LEVEL))
-                        if compression == EXPORT_COMPRESSION_COLD and vars(self).get("_cp") is not None
-                        else (DEFAULT_COLD_LEVEL if compression == EXPORT_COMPRESSION_COLD else None)),
+                    cold_level=None,
                 )
                 cleanup_msg = ""
                 if add_timestamp:

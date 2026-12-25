@@ -89,7 +89,7 @@ class TestColdLargeD(unittest.TestCase):
                 archive = write_l5_context(files, frame_bytes=frame)
                 self.assertEqual(archive.getvalue(), reference)
         reader = v2.Reader(io.BytesIO(reference))
-        self.assertEqual(reader.root["decoder_min"], "0.8.0")
+        self.assertEqual(reader.root["decoder_min"], "0.10.0")
         self.assertEqual(reader.root["context_index"]["schema"], context_v2.SCHEMA)
         self.assertEqual(reader.verify()["context"]["integrity"], "VERIFIED")
         self.assertEqual(b"".join(reader.iter_file("unicode.py")), data)

@@ -149,7 +149,11 @@ class TestColdLargeC(unittest.TestCase):
         symbols = list(structure.iter_symbols(reader, path="complex.py"))
         class_id = next(item["id"] for item in symbols if item["name"] == "Complex")
         method_id = next(item["id"] for item in symbols if item["name"] == "method")
-        edges = [record for _key, record in logical_graph(reader)["outgoing"]]
+        native = graph.GraphReader(reader)
+        edges = [
+            native._validate_edge(record, key, "outgoing")
+            for key, record in logical_graph(reader)["outgoing"]
+        ]
         class_call = next(
             edge for edge in edges
             if edge["path"] == "complex.py" and edge["line"] == 8 and edge["relation"] == "calls"

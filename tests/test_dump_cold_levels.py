@@ -139,11 +139,13 @@ class ColdLevelTests(unittest.TestCase):
     def test_selector_exposes_l3_l4_l5_with_l5_default(self):
         self.assertEqual(gui.DEFAULT_COLD_LEVEL, "L5")
         self.assertEqual(DEFAULT_LEVEL, "L5")
-        self.assertEqual(len(gui.COLD_LEVEL_OPTIONS), 3)
-        self.assertTrue(gui.COLD_LEVEL_OPTIONS[0].startswith("L3 — Selective Navigation & Token Budget"))
-        self.assertTrue(gui.COLD_LEVEL_OPTIONS[1].startswith("L4 — Structural Indexing"))
-        self.assertTrue(gui.COLD_LEVEL_OPTIONS[2].startswith("L5 — Indexed Code Intelligence & Context Retrieval"))
-        for index, level in enumerate(("L3", "L4", "L5")):
+        self.assertEqual(len(gui.COLD_LEVEL_OPTIONS), 5)
+        self.assertTrue(gui.COLD_LEVEL_OPTIONS[0].startswith("ONE — Compact archive"))
+        self.assertTrue(gui.COLD_LEVEL_OPTIONS[1].startswith("TWO — Compact archive"))
+        self.assertTrue(gui.COLD_LEVEL_OPTIONS[2].startswith("L3 — Selective Navigation & Token Budget"))
+        self.assertTrue(gui.COLD_LEVEL_OPTIONS[3].startswith("L4 — Structural Indexing"))
+        self.assertTrue(gui.COLD_LEVEL_OPTIONS[4].startswith("L5 — Indexed Code Intelligence & Context Retrieval"))
+        for index, level in enumerate(("ONE", "TWO", "L3", "L4", "L5")):
             self.assertEqual(gui.normalize_cold_level(gui.COLD_LEVEL_OPTIONS[index]), level)
         self.assertEqual(gui.normalize_cold_level("L6"), "L5")
         self.assertEqual(gui.normalize_cold_level("L6 — Task-Oriented Context Retrieval"), "L5")

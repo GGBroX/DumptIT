@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 import bz2
-from collections import deque
+from collections import OrderedDict, deque
 import hashlib
 import io
 import json
@@ -27,15 +27,28 @@ from .cold_codec import ColdArchiveError
 
 MAGIC = b"DUMP-COLD/2\n"
 FORMAT = "DUMP-COLD/2"
-DECODER_VERSION = "0.8.0"
+DECODER_VERSION = "0.11.0"
 MIN_DECODER = "0.5.0"
+BLOCK_DECODER_MIN = "0.11.0"
+METADATA_BLOCK_VERSION = 1
 LEVEL_DECODER_MIN = {"L3": "0.5.0", "L4": "0.6.0", "L5": "0.7.0"}
 LEVEL_DECODER_SUPPORT = {
-    "L3": {"0.5.0"}, "L4": {"0.6.0"}, "L5": {"0.7.0", "0.8.0"},
+    "L3": {"0.5.0"}, "L4": {"0.6.0"},
+    "L5": {"0.7.0", "0.8.0", "0.9.0", "0.10.0", BLOCK_DECODER_MIN},
 }
 ROOT_SCHEMAS = {"L3": "DUMP-COLD2-ROOT/1", "L4": "DUMP-COLD2-ROOT/2", "L5": "DUMP-COLD2-ROOT/3"}
 FOOTER_MAGIC = b"COLD2-FOOTER\x00\x00\x00\x00"
 FOOTER = struct.Struct("<16sQQ32s32s")
+PAGE_ENVELOPE_MAGIC = b"COLD2PZ1"
+PAGE_ENVELOPE = struct.Struct("<8sBI32s")
+PAGE_METHOD_ZLIB = 1
+BLOCK_ENVELOPE_MAGIC = b"COLD2BX1"
+BLOCK_ENVELOPE = struct.Struct("<8sBII32s")
+BLOCK_METHOD_LITERAL = 1
+BLOCK_METHOD_XZ = 2
+BLOCK_PAGE_ENTRY = struct.Struct("<II32s")
+BLOCK_DIRECTORY_ENTRY = struct.Struct("<QQ32s")
+PAGE_DIRECTORY_ENTRY = struct.Struct("<II")
 MAX_UINT64 = (1 << 64) - 1
 CHUNK_BYTES = 8 * 1024 * 1024
 COPY_BYTES = 1024 * 1024
@@ -43,6 +56,14 @@ PAGE_FANOUT = 32
 MAX_PAGE_BYTES = 512 * 1024
 MAX_ROOT_BYTES = 64 * 1024
 MAX_STORED_CHUNK = CHUNK_BYTES * 2
+MAX_BLOCK_RAW_BYTES = 1024 * 1024
+MAX_BLOCK_PAGES = 4096
+MAX_BLOCK_PAYLOAD_BYTES = MAX_BLOCK_RAW_BYTES + MAX_BLOCK_PAGES * BLOCK_PAGE_ENTRY.size
+MAX_BLOCK_STORED_BYTES = 2 * 1024 * 1024
+MAX_BLOCK_DIRECTORY_BYTES = 64 * 1024 * 1024
+MAX_PAGE_DIRECTORY_BYTES = 64 * 1024 * 1024
+MAX_LOGICAL_PAGE_CACHE_BYTES = 1024 * 1024
+MAX_LOGICAL_PAGE_CACHE_PAGES = 64
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 METHODS = ("literal", "zlib", "bzip2", "xz")
 
@@ -98,13 +119,20 @@ def _path(path):
 
 
 def _check_ref(ref):
-    if not isinstance(ref, dict) or set(ref) != {"offset", "length", "sha256", "first", "last"}:
+    if not isinstance(ref, dict):
         _fail("Invalid COLD/2 metadata reference")
-    _uint(ref["offset"])
-    _uint(ref["length"], maximum=MAX_PAGE_BYTES)
-    if not ref["length"]:
-        _fail("Empty metadata page")
-    _sha(ref["sha256"])
+    physical = {"offset", "length", "sha256", "first", "last"}
+    logical = {"page", "first", "last"}
+    if set(ref) == physical:
+        _uint(ref["offset"])
+        _uint(ref["length"], maximum=MAX_PAGE_BYTES)
+        if not ref["length"]:
+            _fail("Empty metadata page")
+        _sha(ref["sha256"])
+    elif set(ref) == logical:
+        _uint(ref["page"], maximum=MAX_PAGE_DIRECTORY_BYTES // PAGE_DIRECTORY_ENTRY.size - 1)
+    else:
+        _fail("Invalid COLD/2 metadata reference")
     for key in ("first", "last"):
         if type(ref[key]) not in (int, str):
             _fail("Invalid page key")
@@ -113,12 +141,129 @@ def _check_ref(ref):
     return ref
 
 
+def _encode_metadata_page(raw: bytes) -> bytes:
+    """Compress one bounded page, retaining raw JSON when compression is not smaller."""
+    _uint(len(raw), maximum=MAX_PAGE_BYTES)
+    packed = zlib.compress(raw, level=6)
+    envelope = PAGE_ENVELOPE.pack(
+        PAGE_ENVELOPE_MAGIC, PAGE_METHOD_ZLIB, len(raw), hashlib.sha256(raw).digest(),
+    ) + packed
+    return envelope if len(envelope) < len(raw) else raw
+
+
+def _decode_metadata_page(stored: bytes) -> bytes:
+    """Decode a versioned page envelope with bounded output and dual hashing."""
+    if not stored.startswith(PAGE_ENVELOPE_MAGIC):
+        return stored
+    if len(stored) <= PAGE_ENVELOPE.size:
+        _fail("Truncated COLD/2 metadata page envelope")
+    magic, method, raw_length, raw_digest = PAGE_ENVELOPE.unpack(
+        stored[:PAGE_ENVELOPE.size],
+    )
+    if (magic != PAGE_ENVELOPE_MAGIC or method != PAGE_METHOD_ZLIB
+            or not 1 <= raw_length <= MAX_PAGE_BYTES):
+        _fail("Unsupported COLD/2 metadata page envelope")
+    packed = stored[PAGE_ENVELOPE.size:]
+    try:
+        decoder = zlib.decompressobj()
+        raw = decoder.decompress(packed, raw_length + 1)
+    except zlib.error as exc:
+        raise Cold2Error("Corrupt compressed COLD/2 metadata page") from exc
+    if (len(raw) != raw_length or not decoder.eof or decoder.unused_data
+            or decoder.unconsumed_tail):
+        _fail("Invalid compressed COLD/2 metadata page length or trailer")
+    if hashlib.sha256(raw).digest() != raw_digest:
+        _fail("COLD/2 metadata page raw checksum mismatch")
+    return raw
+
+
+def _encode_metadata_block(raw_pages):
+    """Encode independent logical pages into one bounded physical block."""
+    if not isinstance(raw_pages, (list, tuple)) or not 1 <= len(raw_pages) <= MAX_BLOCK_PAGES:
+        _fail("Invalid metadata block page count")
+    table = bytearray()
+    data = bytearray()
+    for raw in raw_pages:
+        if type(raw) is not bytes or not 1 <= len(raw) <= MAX_PAGE_BYTES:
+            _fail("Invalid logical metadata page size")
+        offset = len(data)
+        _uint(offset, maximum=MAX_BLOCK_RAW_BYTES)
+        table.extend(BLOCK_PAGE_ENTRY.pack(offset, len(raw), hashlib.sha256(raw).digest()))
+        data.extend(raw)
+        if len(data) > MAX_BLOCK_RAW_BYTES:
+            _fail("Metadata block exceeds raw byte limit")
+    payload = bytes(table + data)
+    if len(payload) > MAX_BLOCK_PAYLOAD_BYTES:
+        _fail("Metadata block exceeds payload limit")
+    packed = lzma.compress(payload, format=lzma.FORMAT_XZ, preset=6)
+    method = BLOCK_METHOD_XZ if len(packed) < len(payload) else BLOCK_METHOD_LITERAL
+    body = packed if method == BLOCK_METHOD_XZ else payload
+    envelope = BLOCK_ENVELOPE.pack(
+        BLOCK_ENVELOPE_MAGIC, method, len(payload), len(raw_pages), hashlib.sha256(payload).digest(),
+    )
+    stored = envelope + body
+    if len(stored) > MAX_BLOCK_STORED_BYTES:
+        _fail("Metadata block exceeds stored byte limit")
+    return stored
+
+
+def _decode_metadata_block(stored):
+    """Decode and validate a block, returning payload, page table and data offset."""
+    if not isinstance(stored, bytes) or len(stored) <= BLOCK_ENVELOPE.size:
+        _fail("Truncated COLD/2 metadata block")
+    if len(stored) > MAX_BLOCK_STORED_BYTES or not stored.startswith(BLOCK_ENVELOPE_MAGIC):
+        _fail("Unsupported COLD/2 metadata block envelope")
+    magic, method, raw_length, page_count, raw_digest = BLOCK_ENVELOPE.unpack(
+        stored[:BLOCK_ENVELOPE.size],
+    )
+    table_bytes = page_count * BLOCK_PAGE_ENTRY.size
+    if (magic != BLOCK_ENVELOPE_MAGIC or method not in {BLOCK_METHOD_LITERAL, BLOCK_METHOD_XZ}
+            or not 1 <= page_count <= MAX_BLOCK_PAGES
+            or raw_length <= table_bytes or raw_length > MAX_BLOCK_PAYLOAD_BYTES
+            or raw_length - table_bytes > MAX_BLOCK_RAW_BYTES):
+        _fail("Invalid COLD/2 metadata block header")
+    body = stored[BLOCK_ENVELOPE.size:]
+    try:
+        if method == BLOCK_METHOD_LITERAL:
+            if len(body) != raw_length:
+                _fail("Literal metadata block length mismatch")
+            payload = body
+        else:
+            decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=256 * 1024 * 1024)
+            payload = decoder.decompress(body, raw_length + 1)
+            if not decoder.eof or decoder.unused_data:
+                _fail("Incomplete or trailing compressed metadata block")
+    except (lzma.LZMAError, EOFError, OSError, ValueError) as exc:
+        raise Cold2Error("Corrupt compressed COLD/2 metadata block") from exc
+    if len(payload) != raw_length or hashlib.sha256(payload).digest() != raw_digest:
+        _fail("Metadata block payload length or checksum mismatch")
+    data_offset = table_bytes
+    entries = []
+    expected_offset = 0
+    for index in range(page_count):
+        offset, length, digest = BLOCK_PAGE_ENTRY.unpack(
+            payload[index * BLOCK_PAGE_ENTRY.size:(index + 1) * BLOCK_PAGE_ENTRY.size],
+        )
+        if offset != expected_offset or not 1 <= length <= MAX_PAGE_BYTES:
+            _fail("Noncanonical metadata block page table")
+        entries.append((offset, length, digest))
+        expected_offset += length
+    if expected_offset != raw_length - data_offset:
+        _fail("Metadata block page table does not cover payload")
+    return payload, entries, data_offset
+
+
+def _logical_ref(page_id, ref):
+    return {"page": page_id, "first": ref["first"], "last": ref["last"]}
+
+
 class _PagedTreeWriter:
     """Sorted key-value Merkle tree, O(fanout * log(files/chunks)) metadata RAM."""
 
-    def __init__(self, stream, kind):
+    def __init__(self, stream, kind, *, compress=False):
         self.stream = stream
         self.kind = kind
+        self.compress = compress
         self.pending = [[]]
         self.last = None
         self.count = 0
@@ -153,10 +298,13 @@ class _PagedTreeWriter:
         raw = _json_bytes(data)
         if len(raw) > MAX_PAGE_BYTES:
             _fail("COLD/2 metadata page exceeds bounded operational size")
+        stored = _encode_metadata_page(raw) if self.compress else raw
+        if len(stored) > MAX_PAGE_BYTES:
+            _fail("Stored COLD/2 metadata page exceeds bounded operational size")
         offset = self.stream.tell()
-        _uint(offset + len(raw))
-        self.stream.write(raw)
-        ref = {"offset": offset, "length": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+        _uint(offset + len(stored))
+        self.stream.write(stored)
+        ref = {"offset": offset, "length": len(stored), "sha256": hashlib.sha256(stored).hexdigest(),
                "first": first, "last": last}
         self._push(level + 1, ref)
 
@@ -269,7 +417,8 @@ def write_cold2(
         observer.checkpoint()
         observer.phase_started("archive_serialization", unit_name="bytes")
     stream.write(MAGIC)
-    source_tree = _PagedTreeWriter(stream, "sources")
+    compress_metadata = level == "L5"
+    source_tree = _PagedTreeWriter(stream, "sources", compress=compress_metadata)
     file_count = segment_count = total_size = compressed_size = 0
     with _identity_registry() as identities:
         pairs = ((k, files[k]) for k in sorted(files)) if isinstance(files, Mapping) else iter(files)
@@ -278,7 +427,7 @@ def write_cold2(
                 observer.checkpoint()
             path, identity = _path(raw_path)
             _register_identity(identities, identity)
-            segments = _PagedTreeWriter(stream, "segments")
+            segments = _PagedTreeWriter(stream, "segments", compress=compress_metadata)
             size = 0
             digest = hashlib.sha256()
             with _source_stream(source) as handle:
@@ -328,9 +477,7 @@ def write_cold2(
                                    "segments": segments.finish(), "segment_count": segments.count})
             file_count += 1
             total_size = _uint(total_size + size)
-    decoder_min = "0.8.0" if context is not None else LEVEL_DECODER_MIN[level]
-    if level == "L5" and context is None:
-        decoder_min = "0.7.0"
+    decoder_min = "0.9.0" if level == "L5" else LEVEL_DECODER_MIN[level]
     root = {"format": FORMAT, "schema": ROOT_SCHEMAS[level], "level": level,
             "decoder_min": decoder_min, "source_files": file_count,
             "source_bytes": total_size, "segment_count": segment_count,
@@ -339,14 +486,15 @@ def write_cold2(
     structure_descriptor = None
     graph_descriptor = None
     if structure is not None:
-        structure_descriptor = structure.write_to(stream)
+        structure_descriptor = structure.write_to(stream, compress=compress_metadata)
         root["structure_index"] = structure_descriptor
     if graph is not None:
-        graph_descriptor = graph.write_to(stream)
+        graph_descriptor = graph.write_to(stream, compress=compress_metadata)
         root["graph_index"] = graph_descriptor
+        root["decoder_min"] = graph_descriptor["decoder_min"]
     if context is not None:
         root["context_index"] = context.write_to(
-            stream, structure_descriptor, graph_descriptor,
+            stream, structure_descriptor, graph_descriptor, compress=compress_metadata,
         )
     raw_root = _json_bytes(root)
     if len(raw_root) > MAX_ROOT_BYTES:
@@ -372,6 +520,20 @@ class Reader:
 
     def __init__(self, stream: BinaryIO):
         self.stream = stream
+        self._chunk_cache_key = None
+        self._chunk_cache_value = None
+        self._file_cache_path = None
+        self._file_cache_value = None
+        self._segment_cache_desc = None
+        self._segment_cache_value = None
+        self._block_cache_key = None
+        self._block_cache_value = None
+        self._logical_page_cache = OrderedDict()
+        self._logical_page_cache_bytes = 0
+        self._metadata_page_count = None
+        self._metadata_block_count = None
+        self._block_directory_offset = None
+        self._page_directory_offset = None
         try:
             stream.seek(0, io.SEEK_END)
             self.size = stream.tell()
@@ -388,6 +550,8 @@ class Reader:
         _uint(length, maximum=MAX_ROOT_BYTES)
         if offset < len(MAGIC) or not length or offset + length != footer_pos:
             _fail("Invalid COLD/2 root position")
+        self.root_offset = offset
+        self.footer_offset = footer_pos
         raw = self.read_at(offset, length)
         if hashlib.sha256(raw).digest() != digest:
             _fail("Root directory checksum mismatch")
@@ -397,7 +561,7 @@ class Reader:
                     "source_bytes", "segment_count", "source_index", "instructions"}
         optional = set(root) - expected
         if (not set(root) >= expected
-                or not optional <= {"structure_index", "graph_index", "context_index"}
+                or not optional <= {"structure_index", "graph_index", "context_index", "metadata_blocks"}
                 or root["format"] != FORMAT):
             _fail("Unknown COLD/2 root schema")
         level = root["level"]
@@ -408,10 +572,13 @@ class Reader:
         structure_present = "structure_index" in root
         graph_present = "graph_index" in root
         context_present = "context_index" in root
+        blocks_present = "metadata_blocks" in root
         if ((level in {"L4", "L5"}) != structure_present
                 or (level == "L5") != graph_present
                 or level != "L5" and context_present
-                or context_present and root["decoder_min"] != "0.8.0"
+                or context_present and root["decoder_min"] not in {"0.8.0", "0.9.0", "0.10.0", BLOCK_DECODER_MIN}
+                or (root["decoder_min"] == BLOCK_DECODER_MIN) != blocks_present
+                or blocks_present and level != "L5"
                 or level == "L3" and optional
                 or level == "L4" and graph_present):
             _fail("COLD/2 level and metadata directories are inconsistent")
@@ -423,6 +590,8 @@ class Reader:
             _check_ref(root["source_index"])
         elif root["source_files"]:
             _fail("Missing COLD/2 file directory")
+        if blocks_present:
+            self._load_metadata_blocks(root["metadata_blocks"])
         if "structure_index" in root:
             from .cold_structure_v2 import validate_descriptor
             try:
@@ -442,8 +611,6 @@ class Reader:
             except (ValueError, TypeError, KeyError) as exc:
                 raise Cold2Error("Invalid COLD/2 L5 context root descriptor") from exc
         self.root = root
-        self.root_offset = offset
-        self.footer_offset = footer_pos
 
     def read_at(self, offset, length):
         _uint(offset)
@@ -456,13 +623,128 @@ class Reader:
             _fail("Truncated COLD/2 archive")
         return data
 
+    def _directory(self, descriptor, entry_size, maximum):
+        if not isinstance(descriptor, dict) or set(descriptor) != {"offset", "length", "sha256"}:
+            _fail("Invalid COLD/2 binary directory descriptor")
+        offset = _uint(descriptor["offset"])
+        length = _uint(descriptor["length"], maximum=maximum)
+        _sha(descriptor["sha256"])
+        if (not length or length % entry_size or offset < len(MAGIC)
+                or offset + length > self.root_offset):
+            _fail("Invalid COLD/2 binary directory bounds")
+        digest = hashlib.sha256()
+        for position in range(offset, offset + length, COPY_BYTES):
+            digest.update(self.read_at(position, min(COPY_BYTES, offset + length - position)))
+        if digest.hexdigest() != descriptor["sha256"]:
+            _fail("COLD/2 binary directory checksum mismatch")
+        return offset, length
+
+    def _load_metadata_blocks(self, descriptor):
+        if (not isinstance(descriptor, dict)
+                or set(descriptor) != {"version", "metadata_start", "block_directory", "page_directory"}
+                or _uint(descriptor["version"]) != METADATA_BLOCK_VERSION):
+            _fail("Unsupported COLD/2 metadata block directory")
+        metadata_start = _uint(descriptor["metadata_start"])
+        if not len(MAGIC) <= metadata_start < self.root_offset:
+            _fail("Invalid COLD/2 metadata block origin")
+        block_offset, block_length = self._directory(
+            descriptor["block_directory"], BLOCK_DIRECTORY_ENTRY.size, MAX_BLOCK_DIRECTORY_BYTES,
+        )
+        page_offset, page_length = self._directory(
+            descriptor["page_directory"], PAGE_DIRECTORY_ENTRY.size, MAX_PAGE_DIRECTORY_BYTES,
+        )
+        if (block_offset < metadata_start
+                or block_offset + block_length != page_offset
+                or page_offset + page_length != self.root_offset):
+            _fail("Noncanonical COLD/2 metadata block layout")
+        self._metadata_block_count = block_length // BLOCK_DIRECTORY_ENTRY.size
+        self._metadata_page_count = page_length // PAGE_DIRECTORY_ENTRY.size
+        self._block_directory_offset = block_offset
+        self._page_directory_offset = page_offset
+        position = metadata_start
+        for block_id in range(self._metadata_block_count):
+            entry = self.read_at(
+                block_offset + block_id * BLOCK_DIRECTORY_ENTRY.size, BLOCK_DIRECTORY_ENTRY.size,
+            )
+            offset, length, _digest = BLOCK_DIRECTORY_ENTRY.unpack(entry)
+            if (offset != position or length <= BLOCK_ENVELOPE.size
+                    or length > MAX_BLOCK_STORED_BYTES):
+                _fail("Noncontiguous or invalid COLD/2 metadata block directory")
+            position = offset + length
+        if position != block_offset:
+            _fail("COLD/2 metadata blocks do not cover their declared region")
+
+    def _block_entry(self, block_id):
+        if self._metadata_block_count is None or not 0 <= block_id < self._metadata_block_count:
+            _fail("Invalid COLD/2 metadata block reference")
+        entry = self.read_at(
+            self._block_directory_offset + block_id * BLOCK_DIRECTORY_ENTRY.size,
+            BLOCK_DIRECTORY_ENTRY.size,
+        )
+        return BLOCK_DIRECTORY_ENTRY.unpack(entry)
+
+    def _clear_logical_page_cache(self):
+        self._logical_page_cache.clear()
+        self._logical_page_cache_bytes = 0
+
+    def _cache_logical_page(self, page_id, raw):
+        if len(raw) > MAX_LOGICAL_PAGE_CACHE_BYTES:
+            return
+        self._logical_page_cache[page_id] = raw
+        self._logical_page_cache_bytes += len(raw)
+        self._logical_page_cache.move_to_end(page_id)
+        while (len(self._logical_page_cache) > MAX_LOGICAL_PAGE_CACHE_PAGES
+                or self._logical_page_cache_bytes > MAX_LOGICAL_PAGE_CACHE_BYTES):
+            _key, evicted = self._logical_page_cache.popitem(last=False)
+            self._logical_page_cache_bytes -= len(evicted)
+
+    def _logical_page(self, ref):
+        if self._metadata_page_count is None or ref["page"] >= self._metadata_page_count:
+            _fail("Logical metadata page outside COLD/2 page directory")
+        cached = self._logical_page_cache.get(ref["page"])
+        if cached is not None:
+            self._logical_page_cache.move_to_end(ref["page"])
+            return cached
+        mapping = self.read_at(
+            self._page_directory_offset + ref["page"] * PAGE_DIRECTORY_ENTRY.size,
+            PAGE_DIRECTORY_ENTRY.size,
+        )
+        block_id, page_index = PAGE_DIRECTORY_ENTRY.unpack(mapping)
+        offset, length, stored_digest = self._block_entry(block_id)
+        if self._block_cache_key != block_id:
+            self._block_cache_key = None
+            self._block_cache_value = None
+            stored = self.read_at(offset, length)
+            if hashlib.sha256(stored).digest() != stored_digest:
+                _fail("COLD/2 metadata block checksum mismatch")
+            self._block_cache_value = _decode_metadata_block(stored)
+            self._block_cache_key = block_id
+        payload, entries, data_offset = self._block_cache_value
+        if page_index >= len(entries):
+            _fail("Logical metadata page outside its physical block")
+        page_offset, page_length, raw_digest = entries[page_index]
+        start = data_offset + page_offset
+        raw = payload[start:start + page_length]
+        if hashlib.sha256(raw).digest() != raw_digest:
+            _fail("COLD/2 logical metadata page checksum mismatch")
+        self._cache_logical_page(ref["page"], raw)
+        return raw
+
+    def _physical_payload_end(self):
+        descriptor = self.root.get("metadata_blocks")
+        return descriptor["metadata_start"] if descriptor is not None else self.root_offset
+
+    def _physical_page(self, ref):
+        if ref["offset"] < len(MAGIC) or ref["offset"] + ref["length"] > self._physical_payload_end():
+            _fail("Metadata reference outside COLD/2 payload")
+        stored = self.read_at(ref["offset"], ref["length"])
+        if hashlib.sha256(stored).hexdigest() != ref["sha256"]:
+            _fail("COLD/2 metadata page checksum mismatch")
+        return _decode_metadata_page(stored)
+
     def _page(self, ref, kind):
         _check_ref(ref)
-        if ref["offset"] < len(MAGIC) or ref["offset"] + ref["length"] > self.root_offset:
-            _fail("Metadata reference outside COLD/2 payload")
-        raw = self.read_at(ref["offset"], ref["length"])
-        if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
-            _fail("COLD/2 metadata page checksum mismatch")
+        raw = self._logical_page(ref) if "page" in ref else self._physical_page(ref)
         page = _read_json(raw)
         if page.get("kind") != kind or page.get("type") not in ("leaf", "branch"):
             _fail("Invalid metadata page type")
@@ -563,11 +845,18 @@ class Reader:
         return desc
 
     def file(self, path):
+        if isinstance(path, str) and path == self._file_cache_path:
+            return self._file_cache_value
         normalized, _ = _path(path)
         desc = self._find(self.root["source_index"], "sources", normalized)
         if desc is None:
             _fail(f"COLD/2 file not found: {path}")
-        return self._file_desc(desc)
+        validated = self._file_desc(desc)
+        self._file_cache_path = path
+        self._file_cache_value = validated
+        self._segment_cache_desc = None
+        self._segment_cache_value = None
+        return validated
 
     def _segments(self, desc):
         count = size = 0
@@ -583,7 +872,8 @@ class Reader:
             if record["method"] not in METHODS:
                 _fail("Unknown segment compression")
             _sha(record["sha256"])
-            if record["offset"] < len(MAGIC) or record["offset"] + record["stored_bytes"] > self.root_offset:
+            if (record["offset"] < len(MAGIC)
+                    or record["offset"] + record["stored_bytes"] > self._physical_payload_end()):
                 _fail("Segment outside archive")
             count += 1
             size += record["size"]
@@ -592,6 +882,12 @@ class Reader:
             _fail("File size or segment count differs from descriptor")
 
     def _chunk(self, desc):
+        key = (
+            desc["source_offset"], desc["size"], desc["offset"],
+            desc["stored_bytes"], desc["method"], desc["sha256"],
+        )
+        if key == self._chunk_cache_key:
+            return self._chunk_cache_value
         data = self.read_at(desc["offset"], desc["stored_bytes"])
         try:
             plain = _decompress(desc["method"], data, desc["size"])
@@ -599,6 +895,8 @@ class Reader:
             raise Cold2Error("Corrupt compressed COLD/2 segment") from exc
         if hashlib.sha256(plain).hexdigest() != desc["sha256"]:
             _fail("COLD/2 segment checksum mismatch")
+        self._chunk_cache_key = key
+        self._chunk_cache_value = plain
         return plain
 
     def iter_file(self, path):
@@ -623,14 +921,80 @@ class Reader:
         desc = self.file(path)
         if start > desc["size"] or length > desc["size"] - start:
             _fail("Requested range outside source")
+        end = start + length
+        cached = self._segment_cache_value
+        if (self._segment_cache_desc is desc and cached is not None
+                and cached["source_offset"] <= start
+                and end <= cached["source_offset"] + cached["size"]):
+            chunk = self._chunk(cached)
+            low = cached["source_offset"]
+            yield chunk[start - low:end - low]
+            return
+        cached = None
         for segment in self._segments(desc):
             low, high = segment["source_offset"], segment["source_offset"] + segment["size"]
-            if high <= start or low >= start + length:
+            if high <= start or low >= end:
                 continue
+            cached = segment
             chunk = self._chunk(segment)
-            yield chunk[max(start, low) - low:min(start + length, high) - low]
+            yield chunk[max(start, low) - low:min(end, high) - low]
+        if cached is not None:
+            self._segment_cache_desc = desc
+            self._segment_cache_value = cached
+
+    def _verify_metadata_blocks(self):
+        if self._metadata_page_count is None:
+            return None
+        self._block_cache_key = None
+        self._block_cache_value = None
+        self._clear_logical_page_cache()
+        descriptor = self.root["metadata_blocks"]
+        position = descriptor["metadata_start"]
+        next_page = 0
+        stored_total = raw_total = 0
+        for block_id in range(self._metadata_block_count):
+            offset, length, stored_digest = self._block_entry(block_id)
+            if offset != position:
+                _fail("Noncontiguous COLD/2 metadata block during verification")
+            stored = self.read_at(offset, length)
+            if hashlib.sha256(stored).digest() != stored_digest:
+                _fail("COLD/2 metadata block checksum mismatch during verification")
+            payload, entries, data_offset = _decode_metadata_block(stored)
+            if next_page + len(entries) > self._metadata_page_count:
+                _fail("COLD/2 page directory is shorter than its blocks")
+            mappings = self.read_at(
+                self._page_directory_offset + next_page * PAGE_DIRECTORY_ENTRY.size,
+                len(entries) * PAGE_DIRECTORY_ENTRY.size,
+            )
+            for page_index, (page_offset, page_length, raw_digest) in enumerate(entries):
+                start = data_offset + page_offset
+                raw = payload[start:start + page_length]
+                if hashlib.sha256(raw).digest() != raw_digest:
+                    _fail("COLD/2 logical page checksum mismatch during verification")
+                mapping = PAGE_DIRECTORY_ENTRY.unpack(
+                    mappings[page_index * PAGE_DIRECTORY_ENTRY.size:(page_index + 1) * PAGE_DIRECTORY_ENTRY.size],
+                )
+                if mapping != (block_id, page_index):
+                    _fail("Noncanonical COLD/2 logical page directory coverage")
+                raw_total += page_length
+            next_page += len(entries)
+            stored_total += length
+            position = offset + length
+        if next_page != self._metadata_page_count or position != self._block_directory_offset:
+            _fail("COLD/2 metadata block and page directories differ in coverage")
+        self._block_cache_key = None
+        self._block_cache_value = None
+        return {
+            "version": METADATA_BLOCK_VERSION,
+            "blocks": self._metadata_block_count,
+            "pages": self._metadata_page_count,
+            "stored_bytes": stored_total,
+            "raw_page_bytes": raw_total,
+            "integrity": "VERIFIED",
+        }
 
     def verify(self, full=True):
+        metadata_blocks = self._verify_metadata_blocks()
         count = total = segments = 0
         with _identity_registry() as identities:
             for path, desc in self.files():
@@ -649,6 +1013,8 @@ class Reader:
         result = {"format": FORMAT, "verification": "full" if full else "structural",
                   "files": count, "segments": segments, "source_bytes": total,
                   "integrity": "VERIFIED", "authenticity": "UNVERIFIED"}
+        if metadata_blocks is not None:
+            result["metadata_blocks"] = metadata_blocks
         if "structure_index" in self.root:
             from .cold_structure_v2 import verify_structure
             result["structure"] = verify_structure(self)

@@ -1,4 +1,4 @@
-"""DUMP-COLD-L5-CONTEXT-INDEX/2 streaming lexical storage and retrieval.
+"""DUMP-COLD-L5-CONTEXT-INDEX/3 streaming lexical storage and retrieval.
 
 Source bytes are scanned in bounded frames. UTF-8 decoding, CRLF handling and
 ASCII token carriage preserve logical content across frame boundaries. Line
@@ -23,10 +23,16 @@ from . import cold_unicode_15_1 as _unicode
 from . import cold_search as legacy
 from .cold_structure_v2 import SCHEMA as STRUCTURE_SCHEMA
 
-SCHEMA = "DUMP-COLD-L5-CONTEXT-INDEX/2"
-BUILDER_VERSION = "2.0.0"
+SCHEMA = "DUMP-COLD-L5-CONTEXT-INDEX/3"
+LEGACY_SCHEMA = "DUMP-COLD-L5-CONTEXT-INDEX/2"
+BUILDER_VERSION = "3.0.0"
+LEGACY_BUILDER_VERSION = "2.0.0"
 TOKENIZER_VERSION = "COLD-TOKENS/2"
-DECODER_MIN = "0.8.0"
+DECODER_MIN = "0.10.0"
+REFERENCE_DECODER_MIN = "0.9.0"
+LEGACY_DECODER_MIN = "0.8.0"
+STORAGE_MODEL = "PAGED_MERKLE_TREES_SQLITE_SORT_SPOOL_COMPACT_V3"
+LEGACY_STORAGE_MODEL = "PAGED_MERKLE_TREES_SQLITE_SORT_SPOOL"
 FRAME_BYTES = 1024 * 1024
 MAX_TOKEN_BUFFER = 65536
 MAX_TASK_TERMS = 128
@@ -34,10 +40,14 @@ MAX_CANDIDATES = 100_000
 MAX_POSTINGS_PER_QUERY = 2_000_000
 MAX_SOURCE_BYTES_PER_QUERY = 1024 * 1024 * 1024
 MAX_LINE_PREFIX_BYTES = 65536
-TERMS_KIND = "context-terms-v2"
-POSTINGS_KIND = "context-postings-v2"
-LINES_KIND = "context-lines-v2"
-COVERAGE_KIND = "context-coverage-v2"
+TERMS_KIND = "context-terms-v3"
+POSTINGS_KIND = "context-postings-v3"
+LINES_KIND = "context-lines-v3"
+COVERAGE_KIND = "context-coverage-v3"
+LEGACY_TERMS_KIND = "context-terms-v2"
+LEGACY_POSTINGS_KIND = "context-postings-v2"
+LEGACY_LINES_KIND = "context-lines-v2"
+LEGACY_COVERAGE_KIND = "context-coverage-v2"
 SEP = "\x1e"
 RANGE_SEP = "\x1f"
 MAX_SUFFIX = "\U0010ffff"
@@ -67,6 +77,41 @@ def _line_key(path: str, line: int) -> str:
     return f"{path}{RANGE_SEP}{line:020d}"
 
 
+def _posting_from_compact_key(key: str, term: str) -> dict:
+    parts = key.split(SEP)
+    if len(parts) != 4 or parts[0] != term or parts[1] not in {"0", "1", "2"}:
+        raise ValueError("Invalid compact L5 posting key")
+    field = int(parts[1])
+    path = parts[2]
+    locator_text = parts[3]
+    if (not path or len(locator_text) != 20 or not locator_text.isdigit()
+            or not locator_text.isascii()):
+        raise ValueError("Invalid compact L5 posting locator")
+    locator = int(locator_text)
+    record = {"term": term, "field": field, "path": path, "locator": locator}
+    if key != _posting_key(term, field, path, locator):
+        raise ValueError("Noncanonical compact L5 posting key")
+    return record
+
+
+def _line_from_compact_key(path: str, key: str, record: object) -> dict:
+    prefix = path + RANGE_SEP
+    if not isinstance(record, list) or len(record) != 3 or not key.startswith(prefix):
+        raise ValueError("Invalid compact L5 line map record")
+    line_text = key[len(prefix):]
+    if len(line_text) != 20 or not line_text.isascii() or not line_text.isdigit():
+        raise ValueError("Invalid compact L5 line number")
+    line = int(line_text)
+    byte_start, content_end, byte_end = record
+    terminator = (byte_end - content_end
+                  if type(byte_end) is int and type(content_end) is int else -1)
+    return {
+        "path": path, "line": line, "byte_start": byte_start,
+        "content_end": content_end, "byte_end": byte_end,
+        "terminator_bytes": terminator,
+    }
+
+
 def _source_chunks(value: object) -> Iterator[bytes]:
     from .cold_payloads import Payload
     if isinstance(value, bytes):
@@ -92,10 +137,9 @@ def _source_chunks(value: object) -> Iterator[bytes]:
 def _emit_term(connection: sqlite3.Connection, term: str, field: int,
                path: str, locator: int) -> int:
     key = _posting_key(term, field, path, locator)
-    record = {"term": term, "field": field, "path": path, "locator": locator}
     cursor = connection.execute(
-        "INSERT OR IGNORE INTO postings(key, term, field, path, locator, record) VALUES (?, ?, ?, ?, ?, ?)",
-        (key, term, field, path, locator, _canonical(record).decode("utf-8")),
+        "INSERT OR IGNORE INTO postings(key, term, field, path, locator) VALUES (?, ?, ?, ?, ?)",
+        (key, term, field, path, locator),
     )
     inserted = cursor.rowcount
     if inserted not in (0, 1):
@@ -233,15 +277,11 @@ class _StreamingTokenizer:
 
     def _finish_line(self, content_end: int, end: int) -> None:
         self._finish_token()
-        record = {
-            "path": self.path, "line": self.line, "byte_start": self.line_start,
-            "content_end": content_end, "byte_end": end,
-            "terminator_bytes": end - content_end,
-        }
         self.connection.execute(
-            "INSERT INTO lines(key, path, line, record) VALUES (?, ?, ?, ?)",
+            "INSERT INTO lines(key, path, line, byte_start, content_end, byte_end) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
             (_line_key(self.path, self.line), self.path, self.line,
-             _canonical(record).decode("utf-8")),
+             self.line_start, content_end, end),
         )
         self.line_count += 1
         self.line += 1
@@ -315,9 +355,9 @@ def build_context_spool(files: Mapping[str, object], structure, graph, *, observ
         connection.execute("PRAGMA cache_size=-1024")
         connection.execute("PRAGMA temporary_store=FILE")
         connection.execute("PRAGMA synchronous=OFF")
-        connection.execute("CREATE TABLE postings (key TEXT PRIMARY KEY, term TEXT NOT NULL, field INTEGER NOT NULL, path TEXT NOT NULL, locator INTEGER NOT NULL, record TEXT NOT NULL) WITHOUT ROWID")
+        connection.execute("CREATE TABLE postings (key TEXT PRIMARY KEY, term TEXT NOT NULL, field INTEGER NOT NULL, path TEXT NOT NULL, locator INTEGER NOT NULL) WITHOUT ROWID")
         connection.execute("CREATE INDEX postings_by_term ON postings(term, key)")
-        connection.execute("CREATE TABLE lines (key TEXT PRIMARY KEY, path TEXT NOT NULL, line INTEGER NOT NULL, record TEXT NOT NULL) WITHOUT ROWID")
+        connection.execute("CREATE TABLE lines (key TEXT PRIMARY KEY, path TEXT NOT NULL, line INTEGER NOT NULL, byte_start INTEGER NOT NULL, content_end INTEGER NOT NULL, byte_end INTEGER NOT NULL) WITHOUT ROWID")
         connection.execute("CREATE INDEX lines_by_path ON lines(path, line)")
         connection.execute("CREATE TABLE coverage (path TEXT PRIMARY KEY, record TEXT NOT NULL) WITHOUT ROWID")
         total = int(structure._connection.execute("SELECT COUNT(*) FROM inventory").fetchone()[0])
@@ -432,7 +472,7 @@ class ContextSpool:
         self._graph = graph
         self._written = False
 
-    def write_to(self, stream, structure_descriptor: dict, graph_descriptor: dict) -> dict:
+    def write_to(self, stream, structure_descriptor: dict, graph_descriptor: dict, *, compress: bool = False) -> dict:
         from .cold_codec_v2 import _PagedTreeWriter
         if self._written:
             raise ValueError("L5 context spool cannot be written twice")
@@ -442,44 +482,70 @@ class ContextSpool:
                 or graph_descriptor.get("source_inventory_sha256") != self._structure._inventory_sha256
                 or graph_descriptor.get("structure_schema") != STRUCTURE_SCHEMA):
             raise ValueError("L5 context source association differs from L4/L5 descriptors")
+        from .cold_graph_v2 import (
+            SCHEMA as GRAPH_SCHEMA, REFERENCE_SCHEMA as REFERENCE_GRAPH_SCHEMA,
+            DECODER_MIN as GRAPH_DECODER_MIN,
+            REFERENCE_DECODER_MIN as REFERENCE_GRAPH_DECODER_MIN,
+        )
+        graph_decoders = {
+            GRAPH_SCHEMA: GRAPH_DECODER_MIN,
+            REFERENCE_GRAPH_SCHEMA: REFERENCE_GRAPH_DECODER_MIN,
+        }
+        if (graph_descriptor.get("schema") not in graph_decoders
+                or graph_descriptor.get("decoder_min") != graph_decoders[graph_descriptor.get("schema")]):
+            raise ValueError("Unsupported L5 graph storage for context export")
         connection = self._connection
-        terms = _PagedTreeWriter(stream, TERMS_KIND)
-        postings = _PagedTreeWriter(stream, POSTINGS_KIND)
-        lines = _PagedTreeWriter(stream, LINES_KIND)
-        coverage_tree = _PagedTreeWriter(stream, COVERAGE_KIND)
+        terms = _PagedTreeWriter(stream, TERMS_KIND, compress=compress)
+        postings = _PagedTreeWriter(stream, POSTINGS_KIND, compress=compress)
+        lines = _PagedTreeWriter(stream, LINES_KIND, compress=compress)
+        coverage_tree = _PagedTreeWriter(stream, COVERAGE_KIND, compress=compress)
         distinct_terms = 0
-        for term, count, field0, field1, field2, first, last in connection.execute(
+        for term, count, field0, field1, field2 in connection.execute(
             "SELECT term, COUNT(*), "
             "SUM(CASE WHEN field=0 THEN 1 ELSE 0 END), "
             "SUM(CASE WHEN field=1 THEN 1 ELSE 0 END), "
-            "SUM(CASE WHEN field=2 THEN 1 ELSE 0 END), "
-            "MIN(key), MAX(key) FROM postings GROUP BY term ORDER BY term COLLATE BINARY",
+            "SUM(CASE WHEN field=2 THEN 1 ELSE 0 END) "
+            "FROM postings GROUP BY term ORDER BY term COLLATE BINARY",
         ):
             terms.add(term, {
                 "postings": count, "field_postings": [field0, field1, field2],
-                "first_key": first, "last_key": last,
             })
             distinct_terms += 1
         posting_count = 0
-        for key, raw in connection.execute(
-            "SELECT key, record FROM postings ORDER BY key COLLATE BINARY",
+        for key, term, field, path, locator in connection.execute(
+            "SELECT key, term, field, path, locator FROM postings ORDER BY key COLLATE BINARY",
         ):
-            postings.add(key, json.loads(raw))
+            record = _posting_from_compact_key(key, term)
+            if (record["field"], record["path"], record["locator"]) != (field, path, locator):
+                raise ValueError("L5 posting key and indexed columns differ")
+            postings.add(key, None)
             posting_count += 1
         line_count = 0
-        for key, raw in connection.execute("SELECT key, record FROM lines ORDER BY key COLLATE BINARY"):
-            lines.add(key, json.loads(raw))
+        for key, path, line, byte_start, content_end, byte_end in connection.execute(
+            "SELECT key, path, line, byte_start, content_end, byte_end "
+            "FROM lines ORDER BY key COLLATE BINARY"
+        ):
+            offsets = [byte_start, content_end, byte_end]
+            record = _line_from_compact_key(path, key, offsets)
+            if record["line"] != line or key != _line_key(path, line):
+                raise ValueError("L5 line key and indexed columns differ")
+            lines.add(key, offsets)
             line_count += 1
         source_files = indexed_files = partial_files = 0
         for path, raw in connection.execute("SELECT path, record FROM coverage ORDER BY path COLLATE BINARY"):
             record = json.loads(raw)
-            coverage_tree.add(path, record)
+            if record["path"] != path:
+                raise ValueError("L5 coverage key and record differ")
+            coverage_tree.add(path, {
+                field: value for field, value in record.items()
+                if field not in {"path", "size", "sha256"}
+            })
             source_files += 1
             indexed_files += record["index_status"] == "indexed"
             partial_files += record["partial"]
         descriptor = {
             "schema": SCHEMA, "level": "L5", "builder_version": BUILDER_VERSION,
-            "tokenizer_version": TOKENIZER_VERSION, "decoder_min": DECODER_MIN,
+            "tokenizer_version": TOKENIZER_VERSION, "decoder_min": graph_descriptor["decoder_min"],
             "structure_schema": STRUCTURE_SCHEMA,
             "source_inventory_sha256": self._structure._inventory_sha256,
             "structure_sha256": _sha(_canonical(structure_descriptor)),
@@ -491,7 +557,7 @@ class ContextSpool:
                 "lexically_partial_files": partial_files, "distinct_terms": distinct_terms,
                 "posting_records": posting_count, "indexed_source_lines": line_count,
             },
-            "storage_model": "PAGED_MERKLE_TREES_SQLITE_SORT_SPOOL",
+            "storage_model": STORAGE_MODEL,
             "long_token_model": "STREAMING_EXACT_COLD_TOKENS_1_ABOVE_64KIB",
             "completeness": "RECOGNIZED_LEXICAL_TOKENS_ONLY",
         }
@@ -510,27 +576,54 @@ class ContextSpool:
 
 
 def validate_descriptor(reader, descriptor: object) -> dict:
-    from .cold_codec_v2 import _check_ref
+    from .cold_codec_v2 import BLOCK_DECODER_MIN, _check_ref
     required = {
         "schema", "level", "builder_version", "tokenizer_version", "decoder_min",
         "structure_schema", "source_inventory_sha256", "structure_sha256", "graph_sha256",
         "terms_index", "postings_index", "line_index", "coverage_index", "coverage",
         "storage_model", "long_token_model", "completeness",
     }
-    if not isinstance(descriptor, dict) or set(descriptor) != required or descriptor["schema"] != SCHEMA:
+    if (not isinstance(descriptor, dict) or set(descriptor) != required
+            or descriptor["schema"] not in {SCHEMA, LEGACY_SCHEMA}):
         raise ValueError("Unsupported L5 context schema")
-    if (descriptor["level"] != "L5" or descriptor["builder_version"] != BUILDER_VERSION
+    legacy_storage = descriptor["schema"] == LEGACY_SCHEMA
+    expected_builder = LEGACY_BUILDER_VERSION if legacy_storage else BUILDER_VERSION
+    expected_storage = LEGACY_STORAGE_MODEL if legacy_storage else STORAGE_MODEL
+    if (descriptor["level"] != "L5" or descriptor["builder_version"] != expected_builder
             or descriptor["tokenizer_version"] != TOKENIZER_VERSION
-            or descriptor["decoder_min"] != DECODER_MIN
             or descriptor["structure_schema"] != STRUCTURE_SCHEMA
-            or descriptor["storage_model"] != "PAGED_MERKLE_TREES_SQLITE_SORT_SPOOL"
+            or descriptor["storage_model"] != expected_storage
             or descriptor["long_token_model"] != "STREAMING_EXACT_COLD_TOKENS_1_ABOVE_64KIB"
             or descriptor["completeness"] != "RECOGNIZED_LEXICAL_TOKENS_ONLY"):
-        raise ValueError("Unsupported L5/2 context metadata")
+        raise ValueError("Unsupported L5 context metadata")
     structure = reader.root.get("structure_index")
     graph = reader.root.get("graph_index")
     if not isinstance(structure, dict) or not isinstance(graph, dict):
-        raise ValueError("L5/2 context requires L4 and L5 graph descriptors")
+        raise ValueError("L5 context requires L4 and L5 graph descriptors")
+    from .cold_graph_v2 import (
+        SCHEMA as GRAPH_SCHEMA, REFERENCE_SCHEMA as REFERENCE_GRAPH_SCHEMA,
+        LEGACY_SCHEMA as LEGACY_GRAPH_SCHEMA, DECODER_MIN as GRAPH_DECODER_MIN,
+        REFERENCE_DECODER_MIN as REFERENCE_GRAPH_DECODER_MIN,
+    )
+    if legacy_storage:
+        expected_graph_schema = LEGACY_GRAPH_SCHEMA
+        expected_decoder = LEGACY_DECODER_MIN
+    elif graph.get("schema") == REFERENCE_GRAPH_SCHEMA:
+        expected_graph_schema = REFERENCE_GRAPH_SCHEMA
+        expected_decoder = REFERENCE_GRAPH_DECODER_MIN
+    else:
+        expected_graph_schema = GRAPH_SCHEMA
+        expected_decoder = GRAPH_DECODER_MIN
+    root_decoder = reader.root.get("decoder_min")
+    block_container = (
+        root_decoder == BLOCK_DECODER_MIN
+        and expected_decoder == GRAPH_DECODER_MIN
+        and graph.get("schema") == GRAPH_SCHEMA
+    )
+    if (graph.get("schema") != expected_graph_schema
+            or descriptor["decoder_min"] != expected_decoder
+            or root_decoder != expected_decoder and not block_container):
+        raise ValueError("L5 context and graph storage versions differ")
     if descriptor["source_inventory_sha256"] != structure.get("source_inventory_sha256"):
         raise ValueError("L5 context and source inventory differ")
     if descriptor["structure_sha256"] != _sha(_canonical(structure)):
@@ -564,6 +657,11 @@ class ContextReader:
                  max_source_bytes: int = MAX_SOURCE_BYTES_PER_QUERY) -> None:
         self.reader = reader
         self.descriptor = validate_descriptor(reader, reader.root.get("context_index"))
+        self.legacy_storage = self.descriptor["schema"] == LEGACY_SCHEMA
+        self.terms_kind = LEGACY_TERMS_KIND if self.legacy_storage else TERMS_KIND
+        self.postings_kind = LEGACY_POSTINGS_KIND if self.legacy_storage else POSTINGS_KIND
+        self.lines_kind = LEGACY_LINES_KIND if self.legacy_storage else LINES_KIND
+        self.coverage_kind = LEGACY_COVERAGE_KIND if self.legacy_storage else COVERAGE_KIND
         if (type(max_postings) is not int or not 1 <= max_postings <= (1 << 64) - 1
                 or type(max_source_bytes) is not int
                 or not 1 <= max_source_bytes <= MAX_SOURCE_BYTES_PER_QUERY):
@@ -588,14 +686,22 @@ class ContextReader:
         normalized, _ = _path(path)
         if self._coverage_path == normalized and self._coverage_record is not None:
             return self._coverage_record
-        record = self.reader._find(self.descriptor["coverage_index"], COVERAGE_KIND, normalized)
+        stored = self.reader._find(self.descriptor["coverage_index"], self.coverage_kind, normalized)
         required = {
             "path", "size", "sha256", "analyzer", "index_status", "partial",
             "warnings", "line_count", "posting_count", "completeness",
         }
-        if not isinstance(record, dict) or set(record) != required or record.get("path") != normalized:
+        derived = {"path", "size", "sha256"}
+        expected = required if self.legacy_storage else required - derived
+        if not isinstance(stored, dict) or set(stored) != expected:
             raise ValueError("L5 context coverage not found or invalid")
         source = self.reader.file(normalized)
+        record = dict(stored)
+        if self.legacy_storage:
+            if record.get("path") != normalized:
+                raise ValueError("L5 context coverage path mismatch")
+        else:
+            record.update({"path": normalized, "size": source["size"], "sha256": source["sha256"]})
         if (record["size"] != source["size"] or record["sha256"] != source["sha256"]
                 or record["index_status"] not in ("indexed", "not_indexed")
                 or type(record["partial"]) is not bool
@@ -627,12 +733,23 @@ class ContextReader:
         if cached is not None:
             return cached
         normalized = term if re.fullmatch(r"H:[0-9a-f]{64}", term) else legacy._token_id(_unicode.casefold(term))
-        descriptor = self.reader._find(self.descriptor["terms_index"], TERMS_KIND, normalized)
+        descriptor = self.reader._find(self.descriptor["terms_index"], self.terms_kind, normalized)
         if descriptor is None:
             result = (normalized, None)
             if len(self._term_cache) < MAX_TASK_TERMS:
                 self._term_cache[term] = result
             return result
+        prefix = normalized + SEP
+        if not self.legacy_storage:
+            compact_required = {"postings", "field_postings"}
+            if not isinstance(descriptor, dict) or set(descriptor) != compact_required:
+                raise ValueError("Invalid compact L5 term descriptor")
+            descriptor = {
+                "postings": descriptor["postings"],
+                "field_postings": descriptor["field_postings"],
+                "first_key": prefix,
+                "last_key": prefix + MAX_SUFFIX,
+            }
         required = {"postings", "field_postings", "first_key", "last_key"}
         fields = descriptor.get("field_postings") if isinstance(descriptor, dict) else None
         if (not isinstance(descriptor, dict) or set(descriptor) != required
@@ -643,6 +760,10 @@ class ContextReader:
                 or not isinstance(descriptor["first_key"], str)
                 or not isinstance(descriptor["last_key"], str)):
             raise ValueError("Invalid L5 term descriptor")
+        if (not descriptor["first_key"].startswith(prefix)
+                or not descriptor["last_key"].startswith(prefix)
+                or descriptor["first_key"] > descriptor["last_key"]):
+            raise ValueError("Invalid L5 term posting range")
         result = (normalized, descriptor)
         if len(self._term_cache) < MAX_TASK_TERMS:
             self._term_cache[term] = result
@@ -680,8 +801,12 @@ class ContextReader:
         if type(budget) is not int or not minimum <= budget <= self.max_postings:
             raise ValueError("Invalid L5 posting budget")
         for key, record in self.reader._iter_range(
-            self.descriptor["postings_index"], POSTINGS_KIND, first, last,
+            self.descriptor["postings_index"], self.postings_kind, first, last,
         ):
+            if not self.legacy_storage:
+                if record is not None:
+                    raise ValueError("Compact L5 posting must derive its record from the key")
+                record = _posting_from_compact_key(key, normalized)
             if not isinstance(record, dict) or set(record) != {"term", "field", "path", "locator"}:
                 raise ValueError("Invalid L5 posting record")
             if (record["term"] != normalized
@@ -737,9 +862,11 @@ class ContextReader:
             return
         last = min(last, coverage["line_count"])
         for key, record in self.reader._iter_range(
-            self.descriptor["line_index"], LINES_KIND,
+            self.descriptor["line_index"], self.lines_kind,
             _line_key(path, first), _line_key(path, last),
         ):
+            if not self.legacy_storage:
+                record = _line_from_compact_key(path, key, record)
             validated = self._validate_line(path, key, record, coverage)
             if not first <= validated["line"] <= last:
                 raise ValueError("L5 line map range mismatch")
@@ -892,7 +1019,7 @@ def verify_context(reader) -> dict:
     context = ContextReader(reader, max_postings=(1 << 64) - 1,
                             max_source_bytes=MAX_SOURCE_BYTES_PER_QUERY)
     terms = postings = lines = files = 0
-    for term, descriptor in reader._iter_tree(context.descriptor["terms_index"], TERMS_KIND):
+    for term, descriptor in reader._iter_tree(context.descriptor["terms_index"], context.terms_kind):
         normalized, validated = context.term(term)
         if normalized != term or validated is None:
             raise ValueError("L5 context term verification failed")
@@ -905,16 +1032,18 @@ def verify_context(reader) -> dict:
         postings += sum(field_counts)
     if context.postings_read != context.descriptor["coverage"]["posting_records"]:
         raise ValueError("L5 context posting total differs")
-    for path, record in reader._iter_tree(context.descriptor["coverage_index"], COVERAGE_KIND):
+    for path, record in reader._iter_tree(context.descriptor["coverage_index"], context.coverage_kind):
         coverage = context.coverage(path)
         expected_line = 1
         expected_byte = 0
         file_lines = 0
         if coverage["index_status"] == "indexed":
             for key, raw in reader._iter_range(
-                context.descriptor["line_index"], LINES_KIND,
+                context.descriptor["line_index"], context.lines_kind,
                 _line_key(path, 1), _line_key(path, coverage["line_count"]),
             ):
+                if not context.legacy_storage:
+                    raw = _line_from_compact_key(path, key, raw)
                 line = context._validate_line(path, key, raw, coverage)
                 if line["line"] != expected_line or line["byte_start"] != expected_byte:
                     raise ValueError("L5 context line map is discontinuous")
@@ -931,7 +1060,7 @@ def verify_context(reader) -> dict:
         coverage["indexed_source_lines"], coverage["source_files"],
     ):
         raise ValueError("L5 context coverage totals differ")
-    return {"schema": SCHEMA, "terms": terms, "postings": postings,
+    return {"schema": context.descriptor["schema"], "terms": terms, "postings": postings,
             "lines": lines, "files": files, "integrity": "VERIFIED",
             "completeness": "RECOGNIZED_LEXICAL_TOKENS_ONLY"}
 
@@ -1195,10 +1324,8 @@ def _coverage(context: ContextReader, prefix: str | None, suffixes: tuple[str, .
     else:
         first = ""
     for key, _raw in context.reader._iter_range(
-        context.descriptor["coverage_index"], COVERAGE_KIND, first, MAX_SUFFIX,
+        context.descriptor["coverage_index"], context.coverage_kind, first, MAX_SUFFIX,
     ):
-        if key != _raw.get("path") if isinstance(_raw, dict) else True:
-            raise ValueError("Invalid L5 coverage key")
         if not _path_matches(key, prefix, suffixes):
             continue
         coverage = context.coverage(key)
@@ -1261,12 +1388,15 @@ def _skip_bom(context: ContextReader, path: str, line: Mapping[str, object], enc
 
 def _scope(context: ContextReader) -> dict:
     return {
-        "decoder": "0.8.0", "verification_scope": "SELECTIVE",
+        "decoder": context.descriptor["decoder_min"], "verification_scope": "SELECTIVE",
         "structural_scope": "FULL", "payload_scope": "SELECTIVE_SOURCE_RANGES",
         "authenticity": "UNVERIFIED", "source_fidelity": "UNVERIFIED",
         "context_coverage": context.descriptor["coverage"],
         "completeness": "RECOGNIZED_LEXICAL_TOKENS_ONLY",
-        "storage_model": "KEYSET_PAGINATED_MERKLE_TREES_SQLITE_BUILD_SPOOL",
+        "storage_model": (
+            "KEYSET_PAGINATED_MERKLE_TREES_SQLITE_BUILD_SPOOL"
+            if context.legacy_storage else context.descriptor["storage_model"]
+        ),
     }
 
 
