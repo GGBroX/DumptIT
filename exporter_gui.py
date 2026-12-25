@@ -70,7 +70,7 @@ EXPORT_COMPRESSION_VALUES = (
     EXPORT_COMPRESSION_COLD,
 )
 LEGACY_EXPORT_COMPRESSION_VALUES = EXPORT_COMPRESSION_VALUES + (EXPORT_COMPRESSION_DUMP,)
-# COLD has one archive format, with its decoder embedded in every .cold file.
+# COLD has one archive format, with its decoder embedded regardless of filename.
 DEFAULT_EXPORT_COMPRESSION = EXPORT_COMPRESSION_NONE
 DEFAULT_ZIP_LEVEL = "6"
 MAX_DUMP_DECOMPRESSED_BYTES = 1024 * 1024 * 1024
@@ -279,8 +279,9 @@ def cold_decoder_sidecar_path(out_path: Path) -> Path:
 def _write_cold_one_atomic(
     out_path: Path, files: dict[str, object], *,
     observer: xrt.ExportObserver | None = None,
+    ascii_compressed: bool = False,
 ) -> None:
-    """Publish the single self-decoding COLD archive atomically."""
+    """Publish binary COLD or ASCII zlib/Base85 COLD atomically."""
     from dumpit_tool.cold_one import pack_sources
     observer = observer or xrt.ExportObserver()
     ensure_parent_dir(out_path)
@@ -293,8 +294,22 @@ def _write_cold_one_atomic(
         ) as handle:
             temporary = Path(handle.name)
             with observer.measure("archive_serialization_ns"):
-                report = pack_sources(files, handle, observer=observer)
-        observer.set_metric("archive_bytes", report["archive_bytes"])
+                if ascii_compressed:
+                    from dumpit_tool.cold_ascii import write_ascii_cold
+                    with tempfile.NamedTemporaryFile(
+                        mode="w+b", dir=out_path.parent,
+                        prefix=f".{out_path.name}.binary.", suffix=".tmp", delete=False,
+                    ) as inner:
+                        inner_path = Path(inner.name)
+                    try:
+                        with inner_path.open("w+b") as inner:
+                            report = pack_sources(files, inner, observer=observer)
+                        write_ascii_cold(inner_path, handle, observer=observer)
+                    finally:
+                        inner_path.unlink(missing_ok=True)
+                else:
+                    report = pack_sources(files, handle, observer=observer)
+        observer.set_metric("archive_bytes", temporary.stat().st_size)
         observer.set_metric("source_file_count", report["files"])
         observer.set_metric("source_total_bytes", report["raw_bytes"])
         observer.set_metric("archive_segment_count", report["blocks"])
@@ -311,9 +326,11 @@ def _write_cold_one_atomic(
 def _write_cold_dump_atomic(
     out_path: Path, files: dict[str, object], *,
     observer: xrt.ExportObserver | None = None,
+    ascii_compressed: bool = False,
 ) -> None:
-    """Single COLD writer; no levels, legacy output or decoder sidecars."""
-    _write_cold_one_atomic(out_path, files, observer=observer)
+    """Single COLD payload; optional self-decoding ASCII transport."""
+    _write_cold_one_atomic(out_path, files, observer=observer,
+                           ascii_compressed=ascii_compressed)
 
 
 def _read_dump_archive_bytes(path: Path) -> bytes | None:
@@ -355,12 +372,17 @@ def _read_cold_files(path: Path) -> dict[str, bytes] | None:
         return None
     with path.open("rb") as stream:
         prefix = stream.read(4)
-    if prefix != b"PK\x03\x04":
+    from dumpit_tool.cold_ascii import is_ascii_cold, AsciiReader
+    if prefix == b"PK\x03\x04":
+        from dumpit_tool.cold_one import Reader
+        source = Reader(path)
+    elif is_ascii_cold(path):
+        source = AsciiReader(path)
+    else:
         if suffix == ".cold":
             raise ValueError(f"Invalid or unsupported COLD archive: {path}")
         return None
-    from dumpit_tool.cold_one import Reader
-    with Reader(path) as reader:
+    with source as reader:
         reader.verify_all()
         return {name: b"".join(reader.iter_file(name)) for name in reader.files}
 
@@ -376,12 +398,16 @@ def _open_verified_cold_stream(path: Path) -> tuple | None:
         return None
     with path.open("rb") as stream:
         prefix = stream.read(4)
-    if prefix != b"PK\x03\x04":
+    from dumpit_tool.cold_ascii import is_ascii_cold, AsciiReader
+    if prefix == b"PK\x03\x04":
+        from dumpit_tool.cold_one import Reader
+        source = Reader(path)
+    elif is_ascii_cold(path):
+        source = AsciiReader(path)
+    else:
         if suffix == ".cold":
             raise ValueError(f"Invalid or unsupported COLD archive: {path}")
         return None
-    from dumpit_tool.cold_one import Reader
-    source = Reader(path)
     try:
         source.verify_all()
         return source, _ColdOneReaderBridge(source)
@@ -3410,6 +3436,33 @@ def resolve_export_output_path(
     return apply_export_compression_suffix(base_path, compression)
 
 
+def resolve_cold_readable_export(
+    root: Path,
+    raw_output_file: str,
+    add_timestamp: bool,
+    export_format: str,
+    compression: str,
+    cold_keep_extension: bool = False,
+    cold_ascii: bool = False,
+) -> tuple[Path, str, str, bool]:
+    """ASCII preserves the entered name; binary COLD appends .cold."""
+    if compression == EXPORT_COMPRESSION_COLD:
+        raw = normalize_ui_path(raw_output_file or "")
+        path = Path(raw).resolve() if raw else build_default_output(root, False)
+        if add_timestamp:
+            path = add_timestamp_to_output_path(path)
+        if cold_ascii:
+            return path, export_format, EXPORT_COMPRESSION_COLD, False
+        if path.suffix.lower() != ".cold":
+            path = path.with_name(path.name + ".cold")
+        return path, export_format, EXPORT_COMPRESSION_COLD, False
+    return (
+        resolve_export_output_path(root, raw_output_file, add_timestamp,
+                                   export_format, compression),
+        export_format, compression, False,
+    )
+
+
 def timestamped_output_regex(base_path: Path) -> re.Pattern[str]:
     base = get_output_base_path(base_path)
     plain = _without_compression_suffix(base)
@@ -3795,6 +3848,7 @@ def export_to_file(
     compression: str = DEFAULT_EXPORT_COMPRESSION,
     zip_level: int = int(DEFAULT_ZIP_LEVEL),
     cold_keep_extension: bool = False,
+    cold_ascii: bool = False,
     *,
     progress_callback: Callable[[xrt.ExportProgressEvent], None] | None = None,
     cancel_token: threading.Event | None = None,
@@ -3819,11 +3873,10 @@ def export_to_file(
         EXPORT_COMPRESSION_COLD: ".cold",
     }.get(compression, "")
     actual_suffix = _dump_envelope_suffix(out_path)
-    if compression == EXPORT_COMPRESSION_COLD and cold_keep_extension:
-        if actual_suffix:
-            raise ValueError("Preserved-extension COLD output must not have a compression suffix.")
-    elif actual_suffix != expected_suffix:
-        raise ValueError("Export output extension must match selected compression mode.")
+    if compression != EXPORT_COMPRESSION_COLD and actual_suffix != expected_suffix:
+        # Plain readable TXT follows the supplied filename without forced suffix.
+        if compression != EXPORT_COMPRESSION_NONE:
+            raise ValueError("Export output extension must match selected compression mode.")
     if exclude_files is None:
         exclude_files = {canon_path(out_path)}
     else:
@@ -3861,7 +3914,8 @@ def export_to_file(
         ))
         observer.phase_completed("source_loading", len(paths), len(paths), "files")
         if compression == EXPORT_COMPRESSION_COLD:
-            _write_cold_dump_atomic(out_path, content_by_path, observer=observer)
+            _write_cold_dump_atomic(out_path, content_by_path, observer=observer,
+                                    ascii_compressed=cold_ascii)
         else:
             with observer.measure("readable_encoding_ns"):
                 encoded = encode_readable(content_by_path)
@@ -3919,7 +3973,7 @@ def _execute_export_job(
         export_format=job.export_format,
         compression=job.compression,
         zip_level=job.zip_level,
-        cold_keep_extension=job.keep_original_extension,
+        cold_ascii=job.cold_ascii,
         observer=observer,
     )
     # Publication has committed at this point. Cancellation cannot revoke it,
@@ -4981,7 +5035,7 @@ class DumpItApp(tk.Tk):
         self.header_full_path = tk.BooleanVar(value=False)
         self.export_format = tk.StringVar(value=DEFAULT_EXPORT_FORMAT)
         self.export_compression = tk.StringVar(value=DEFAULT_EXPORT_COMPRESSION)
-        self.cold_keep_extension = tk.BooleanVar(value=False)
+        self.cold_ascii = tk.BooleanVar(value=False)
         self.zip_level = tk.StringVar(value=DEFAULT_ZIP_LEVEL)
         self.output_file = tk.StringVar(value="")
 
@@ -5495,7 +5549,7 @@ class DumpItApp(tk.Tk):
             self.header_full_path,
             self.export_format,
             self.export_compression,
-            self.cold_keep_extension,
+            self.cold_ascii,
             self.zip_level,
             self.output_file,
             self.import_dump_file,
@@ -5722,8 +5776,10 @@ class DumpItApp(tk.Tk):
         self.btn_export.pack(side="right", padx=(6, 2))
 
         self._cold_controls = ttk.Frame(bottom)
-        ttk.Checkbutton(self._cold_controls, text="Keep original extension",
-                        variable=self.cold_keep_extension).pack(side="left", padx=(3, 12))
+        ttk.Checkbutton(
+            self._cold_controls, text="ASCII",
+            variable=self.cold_ascii,
+        ).pack(anchor="w", padx=(3, 4))
 
         # During export the settings are replaced, not extended: APPLY PATCH
         # retains its position even when the application window has fixed height.
@@ -5945,7 +6001,7 @@ class DumpItApp(tk.Tk):
             patterns = normalize_patterns(parse_csv_list(self.include_patterns.get()))
             exclude = {x.lower() for x in parse_csv_list(self.exclude_dirs.get())}
             out = normalize_ui_path(self.output_file.get().strip())
-            out_path = resolve_export_output_path(
+            out_path, _, _, _ = resolve_cold_readable_export(
                 root,
                 out,
                 self.add_timestamp.get(),
@@ -5954,7 +6010,7 @@ class DumpItApp(tk.Tk):
                     vars(self).get("export_compression").get() if vars(self).get("export_compression") is not None else DEFAULT_EXPORT_COMPRESSION,
                     strict=True,
                 ),
-                cold_keep_extension=self.cold_keep_extension.get(),
+                cold_ascii=self.cold_ascii.get(),
             )
             exclude_files = build_output_exclude_files(out_path, self.add_timestamp.get())
             files = collect_files(root, exclude, patterns, self.skip_binary.get(), exclude_files=exclude_files)
@@ -6013,15 +6069,14 @@ class DumpItApp(tk.Tk):
             level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL,
             strict=compression == EXPORT_COMPRESSION_ZIP,
         )
-        cold_keep_var = vars(self).get("cold_keep_extension")
-        keep_cold_extension = cold_keep_var.get() if cold_keep_var is not None else False
-        out_path = resolve_export_output_path(
+        keep_cold_extension = False
+        out_path, export_format, compression, keep_cold_extension = resolve_cold_readable_export(
             root,
             normalize_ui_path(self.output_file.get().strip()),
             add_timestamp,
             export_format,
             compression,
-            cold_keep_extension=keep_cold_extension,
+            cold_ascii=self.cold_ascii.get(),
         )
         return xrt.ExportJob(
             job_id=uuid.uuid4().hex,
@@ -6038,7 +6093,8 @@ class DumpItApp(tk.Tk):
             zip_level=zip_level,
             add_timestamp=add_timestamp,
             keep_old=keep_old,
-            keep_original_extension=keep_cold_extension,
+            keep_original_extension=False,
+            cold_ascii=self.cold_ascii.get() if compression == EXPORT_COMPRESSION_COLD else False,
         )
 
     def _capture_batch_export_job(self, name: str) -> xrt.ExportJob:
@@ -6049,7 +6105,6 @@ class DumpItApp(tk.Tk):
         compression, zip_level = self._read_profile_compression(name)
         section_name = self._sec_ci(self._profile_section(name)) or self._profile_section(name)
         section = self._cp[section_name]
-        keep_cold_extension = section.getboolean("cold_keep_extension", fallback=False)
         return xrt.ExportJob(
             job_id=uuid.uuid4().hex,
             project_root=root,
@@ -6065,7 +6120,9 @@ class DumpItApp(tk.Tk):
             zip_level=zip_level,
             add_timestamp=add_timestamp,
             keep_old=keep_old,
-            keep_original_extension=keep_cold_extension,
+            keep_original_extension=False,
+            cold_ascii=(compression == EXPORT_COMPRESSION_COLD and
+                        section.getboolean("cold_ascii", fallback=False)),
         )
 
     def _set_export_progress_visible(self, visible: bool) -> None:
@@ -6362,7 +6419,7 @@ class DumpItApp(tk.Tk):
                 "header_full_path": "False",
                 "export_format": DEFAULT_EXPORT_FORMAT,
                 "export_compression": DEFAULT_EXPORT_COMPRESSION,
-                "cold_keep_extension": "False",
+                "cold_ascii": "False",
                 "zip_level": DEFAULT_ZIP_LEVEL,
                 "import_dump_file": "",
                 "import_target_dir": "",
@@ -6433,7 +6490,7 @@ class DumpItApp(tk.Tk):
                 "header_full_path": "False",
                 "export_format": DEFAULT_EXPORT_FORMAT,
                 "export_compression": DEFAULT_EXPORT_COMPRESSION,
-                "cold_keep_extension": "False",
+                "cold_ascii": "False",
                 "zip_level": DEFAULT_ZIP_LEVEL,
                 "import_dump_file": "",
                 "import_target_dir": "",
@@ -6467,8 +6524,7 @@ class DumpItApp(tk.Tk):
             level_var = vars(self).get("zip_level")
             if compression_var is not None:
                 compression_var.set(normalize_export_compression(s.get("export_compression", DEFAULT_EXPORT_COMPRESSION)))
-            if vars(self).get("cold_keep_extension") is not None:
-                self.cold_keep_extension.set(s.getboolean("cold_keep_extension", fallback=False))
+            self.cold_ascii.set(s.getboolean("cold_ascii", fallback=False))
             if level_var is not None:
                 level_var.set(str(normalize_zip_level(s.get("zip_level", s.get("xz_level", DEFAULT_ZIP_LEVEL)))))
 
@@ -6522,9 +6578,9 @@ class DumpItApp(tk.Tk):
         self._cp[sec_real]["export_compression"] = normalize_export_compression(
             compression_var.get() if compression_var is not None else DEFAULT_EXPORT_COMPRESSION
         )
-        self._cp[sec_real]["cold_keep_extension"] = str(
-            vars(self)["cold_keep_extension"].get() if "cold_keep_extension" in vars(self) else False
-        )
+        self._cp[sec_real].pop("cold_keep_extension", None)
+        self._cp[sec_real].pop("cold_readable_txt", None)
+        self._cp[sec_real]["cold_ascii"] = str(self.cold_ascii.get())
         self._cp[sec_real].pop("cold_level", None)
         self._cp[sec_real]["zip_level"] = str(normalize_zip_level(
             level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL,
@@ -6705,7 +6761,7 @@ class DumpItApp(tk.Tk):
         self.header_full_path.set(False)
         self.export_format.set(DEFAULT_EXPORT_FORMAT)
         self.export_compression.set(DEFAULT_EXPORT_COMPRESSION)
-        self.cold_keep_extension.set(False)
+        self.cold_ascii.set(False)
         self.zip_level.set(DEFAULT_ZIP_LEVEL)
         self.output_file.set("")
         self.import_dump_file.set("")
@@ -7819,14 +7875,14 @@ class DumpItApp(tk.Tk):
             compression_var.get() if compression_var is not None else DEFAULT_EXPORT_COMPRESSION,
             strict=True,
         )
-        out_path = resolve_export_output_path(
+        out_path, _, _, _ = resolve_cold_readable_export(
             root,
             out,
             add_timestamp,
             normalize_export_format(self.export_format.get(), strict=True),
             compression,
-            cold_keep_extension=(vars(self)["cold_keep_extension"].get()
-                                 if "cold_keep_extension" in vars(self) else False),
+            cold_ascii=(vars(self)["cold_ascii"].get()
+                        if "cold_ascii" in vars(self) else False),
         )
         return root, out_path, patterns, exclude_dirs, self.skip_binary.get(), self.header_full_path.get(), add_timestamp, keep_old
 
@@ -8134,11 +8190,10 @@ class DumpItApp(tk.Tk):
             level_var.get() if level_var is not None else DEFAULT_ZIP_LEVEL,
             strict=compression == EXPORT_COMPRESSION_ZIP,
         )
-        cold_keep_var = vars(self).get("cold_keep_extension")
-        keep_cold_extension = cold_keep_var.get() if cold_keep_var is not None else False
-        out_path = resolve_export_output_path(
+        keep_cold_extension = False
+        out_path, export_format, compression, keep_cold_extension = resolve_cold_readable_export(
             root, out, add_timestamp, export_format, compression,
-            cold_keep_extension=keep_cold_extension,
+            cold_ascii=self.cold_ascii.get(),
         )
         exclude_files = build_output_exclude_files(out_path, add_timestamp)
 
@@ -8154,7 +8209,7 @@ class DumpItApp(tk.Tk):
             export_format=export_format,
             compression=compression,
             zip_level=zip_level,
-            cold_keep_extension=keep_cold_extension,
+            cold_ascii=self.cold_ascii.get(),
         )
 
         deleted_old = 0
@@ -8344,9 +8399,9 @@ class DumpItApp(tk.Tk):
 
         compression = normalize_export_compression(s.get("export_compression", DEFAULT_EXPORT_COMPRESSION))
         out_str = normalize_ui_path(s.get("output_file", "").strip())
-        out_path = resolve_export_output_path(
+        out_path, export_format, _, _ = resolve_cold_readable_export(
             root, out_str, add_timestamp, export_format, compression,
-            cold_keep_extension=s.getboolean("cold_keep_extension", fallback=False),
+            cold_ascii=s.getboolean("cold_ascii", fallback=False),
         )
 
         return root, out_path, include_patterns, exclude_dirs, skip_binary, header_full_path, add_timestamp, keep_old, export_format
@@ -8524,9 +8579,10 @@ class DumpItApp(tk.Tk):
                     export_format=export_format,
                     compression=compression,
                     zip_level=zip_level,
-                    cold_keep_extension=(self._cp[self._sec_ci(self._profile_section(name)) or self._profile_section(name)]
-                                         .getboolean("cold_keep_extension", fallback=False)
-                                         if vars(self).get("_cp") is not None else False),
+                    cold_ascii=(self._cp[self._sec_ci(self._profile_section(name)) or self._profile_section(name)]
+                                .getboolean("cold_ascii", fallback=False)
+                                if compression == EXPORT_COMPRESSION_COLD
+                                and vars(self).get("_cp") is not None else False),
                 )
                 cleanup_msg = ""
                 if add_timestamp:

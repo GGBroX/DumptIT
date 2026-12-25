@@ -24,8 +24,8 @@ def test_ui_contextual_selectors_and_cold_choice_persistence(tmp_path, monkeypat
             assert not app._export_format_control.winfo_manager()
             assert not app._zip_level_control.winfo_manager()
             assert app._cold_controls.winfo_manager()
-            assert not app.cold_keep_extension.get()
-            app.cold_keep_extension.set(True)
+            assert not app.cold_ascii.get()
+            app.cold_ascii.set(True)
             assert app._save_config(silent=True)
             profile = app._active_profile
         finally:
@@ -35,7 +35,7 @@ def test_ui_contextual_selectors_and_cold_choice_persistence(tmp_path, monkeypat
         try:
             assert app._active_profile == profile
             assert app.export_compression.get() == 'cold'
-            assert app.cold_keep_extension.get()
+            assert app.cold_ascii.get()
             app.export_compression.set(EXPORT_COMPRESSION_ZIP)
             app.update_idletasks()
             assert app._export_format_control.winfo_manager() == 'grid'

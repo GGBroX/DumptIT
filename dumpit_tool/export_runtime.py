@@ -50,6 +50,7 @@ class ExportJob:
     add_timestamp: bool
     keep_old: int
     keep_original_extension: bool
+    cold_ascii: bool = False
 
 
 @dataclass(frozen=True, slots=True)
