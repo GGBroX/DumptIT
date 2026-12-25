@@ -1,16 +1,18 @@
-"""DUMP-COLD-01-C decode, Import and Diff tests, standard library only."""
+"""COLD Import and Diff tests, standard library only."""
 
 from __future__ import annotations
 
-import hashlib
-import io
+import errno
+import lzma
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import types
 import unittest
 from unittest import mock
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -28,7 +30,10 @@ except ImportError:
     sys.modules["tkinter"] = _tkinter
 
 import exporter_gui as e
-from dumpit_tool import cold_codec as cold
+from dumpit_tool import cold_one
+from dumpit_tool import export_runtime as xrt
+from dumpit_tool.cold_one import ArchiveError, pack_sources
+from dumpit_tool.cold_payloads import FilePayload
 
 
 class _Var:
@@ -39,86 +44,18 @@ class _Var:
         return self.value
 
 
-def _stream(archive: bytes) -> io.BytesIO:
-    return io.BytesIO(archive)
-
-
-def _wrapped(data: bytes) -> bytes:
-    output = io.BytesIO()
-    cold._write_b85_wrapped(output, data)
-    return output.getvalue()
-
-
-def _literal_segment(record_id: int, data: bytes) -> dict[str, object]:
-    encoded = cold._encoded_length(len(data))
-    return {
-        "type": "segment",
-        "id": record_id,
-        "offset": 0,
-        "stored_bytes": encoded + (encoded + 1023) // 1024,
-        "encoded_bytes": encoded,
-        "compressed_bytes": len(data),
-        "method": "literal",
-        "size": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
-    }
-
-
-def _file_record(record_id: int, path: str, segments: list[int], data: bytes) -> dict[str, object]:
-    return {
-        "type": "file",
-        "id": record_id,
-        "path": path,
-        "size": len(data),
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "segments": segments,
-    }
-
-
-def _shared_archive() -> tuple[bytes, dict[str, bytes]]:
-    common = b"shared-prefix\x00"
-    a_tail = b"A-tail\r\n"
-    b_tail = b"B-tail\n"
-    orphan = b"orphan-payload\xff"
-    a = common + a_tail
-    b = common + b_tail
-    records = [
-        _file_record(1, "a.bin", [2, 3], a),
-        _literal_segment(2, common),
-        _literal_segment(3, a_tail),
-        _file_record(4, "b.bin", [2, 5], b),
-        _literal_segment(5, b_tail),
-        {
-            "type": "ref",
-            "id": 6,
-            "path": "alias.bin",
-            "target": 1,
-            "size": len(a),
-            "sha256": hashlib.sha256(a).hexdigest(),
-        },
-        _literal_segment(7, orphan),
-    ]
-    instructions = cold._DEFAULT_INSTRUCTIONS
-    limits = dict(cold.DECODER_LIMITS)
-    _header, header, directory, pages, _payload_offset = cold._layout_archive(
-        records, instructions, limits
-    )
-    payload = b"".join((_wrapped(common), _wrapped(a_tail), _wrapped(b_tail), _wrapped(orphan)))
-    archive = header + instructions + directory + b"".join(pages) + payload + cold.END_MARKER
-    return archive, {"a.bin": a, "b.bin": b, "alias.bin": a}
-
-
-def _tamper_first_payload_byte(archive: bytes) -> bytes:
-    decoder = cold._Decoder(_stream(archive))
-    header = decoder.parse_header()
-    offset = int(header["payload_offset"])
-    changed = bytearray(archive)
-    changed[offset] = ord("A") if changed[offset] != ord("A") else ord("B")
-    return bytes(changed)
-
-
 def _write_archive(path: Path, files: dict[str, bytes]) -> None:
-    path.write_bytes(cold.encode_cold(files, method="zlib"))
+    with path.open("w+b") as output:
+        pack_sources(files, output)
+
+
+def _corrupt(path: Path) -> None:
+    """Flip one byte inside the first compressed source block."""
+    with zipfile.ZipFile(path) as archive:
+        item = archive.getinfo("blocks/00000000.xz")
+    data = bytearray(path.read_bytes())
+    data[item.header_offset + 30 + len(item.filename) + item.compress_size // 2] ^= 1
+    path.write_bytes(data)
 
 
 def _export(root: Path, out: Path, compression: str) -> None:
@@ -136,37 +73,8 @@ def _export(root: Path, out: Path, compression: str) -> None:
     )
 
 
-class ColdDecodeAllTests(unittest.TestCase):
-    def test_empty_archive_and_empty_files(self):
-        self.assertEqual(cold.decode_cold(_stream(cold.encode_cold({}))), {})
-        archive = cold.encode_cold({"empty": b"", "alias": b""})
-        self.assertEqual(cold.decode_cold(_stream(archive)), {"empty": b"", "alias": b""})
-
-    def test_shared_ref_and_orphan_segments_are_verified_once(self):
-        archive, expected = _shared_archive()
-        verified = cold.verify_cold(_stream(archive))
-        self.assertEqual(verified["unique_segments_verified"], 4)
-        self.assertEqual(verified["segment_decode_operations"], 5)
-        with mock.patch.object(cold, "_decode_segment", wraps=cold._decode_segment) as decoder:
-            decoded = cold.decode_cold(_stream(archive))
-        self.assertEqual(decoded, expected)
-        self.assertIs(decoded["alias.bin"], decoded["a.bin"])
-        self.assertEqual(decoder.call_count, 4)
-
-    def test_orphan_corruption_is_rejected(self):
-        archive, _expected = _shared_archive()
-        decoder = cold._Decoder(_stream(archive))
-        index = decoder.validate_structure()
-        orphan = index.segment_ids.index(7)
-        offset = index.segment_offsets[orphan]
-        changed = bytearray(archive)
-        changed[offset] = ord("A") if changed[offset] != ord("A") else ord("B")
-        with self.assertRaises(cold.ColdArchiveError):
-            cold.decode_cold(_stream(bytes(changed)))
-
-
 class ColdIntegrationTests(unittest.TestCase):
-    def test_import_preserves_binary_empty_and_ref_files(self):
+    def test_import_preserves_binary_empty_and_duplicate_files(self):
         files = {
             "text.txt": b"first\r\nsecond\n",
             "binary.bin": b"\xff\xfe\x00\x80\r\n",
@@ -204,11 +112,11 @@ class ColdIntegrationTests(unittest.TestCase):
             base = Path(temporary)
             archive = base / "corrupt.cold"
             _write_archive(archive, {"existing.txt": b"new", "other.txt": b"other"})
-            archive.write_bytes(_tamper_first_payload_byte(archive.read_bytes()))
+            _corrupt(archive)
             target = base / "target"
             target.mkdir()
             (target / "existing.txt").write_bytes(b"original")
-            with self.assertRaises(ValueError):
+            with self.assertRaises((ArchiveError, lzma.LZMAError, zipfile.BadZipFile)):
                 e.build_dump_import_plan(
                     dump_path=archive,
                     target_root=target,
@@ -223,13 +131,13 @@ class ColdIntegrationTests(unittest.TestCase):
             base = Path(temporary)
             archive = base / "corrupt.cold"
             _write_archive(archive, {"new.txt": b"new"})
-            archive.write_bytes(_tamper_first_payload_byte(archive.read_bytes()))
+            _corrupt(archive)
             target = base / "absent" / "target"
             app = object.__new__(e.DumpItApp)
             app._get_import_paths = lambda: (archive, target)
             app.import_overwrite = _Var(True)
             with mock.patch.object(e.messagebox, "askyesno", create=True, return_value=True):
-                with self.assertRaises(ValueError):
+                with self.assertRaises((ArchiveError, lzma.LZMAError, zipfile.BadZipFile)):
                     e.DumpItApp._build_import_plan_from_ui(app)
             self.assertFalse(target.exists())
             self.assertFalse(target.parent.exists())
@@ -274,7 +182,7 @@ class ColdIntegrationTests(unittest.TestCase):
                 (root / name).write_bytes(data)
             first = base / "first.cold"
             _export(root, first, e.EXPORT_COMPRESSION_COLD)
-            self.assertEqual(cold.decode_cold(_stream(first.read_bytes())), files)
+            self.assertEqual(e._read_cold_files(first), files)
 
             target = base / "imported"
             plan = e.build_dump_import_plan(
@@ -361,6 +269,85 @@ class ColdIntegrationTests(unittest.TestCase):
                 backup_overwritten=False,
             )
             self.assertEqual((target / "a.txt").read_bytes(), raw_expected)
+
+    def test_spooled_import_and_lazy_diff_preserve_bytes(self):
+        sources = {
+            "pkg/a.py": b"from pkg.b import helper\n",
+            "pkg/b.py": b"def helper():\n    return 17\n",
+            "docs/readme.txt": b"Run the helper.\r\nSecond line.\r\n",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            first = base / "first.cold"
+            second = base / "second.cold"
+            _write_archive(first, sources)
+            _write_archive(second, {**sources, "pkg/b.py": b"def helper():\n    return 18\n"})
+            with mock.patch.object(e, "COLD_STREAM_RESIDENT_BYTES", 1):
+                plan = e.build_dump_import_plan(
+                    dump_path=first, target_root=base / "imported", overwrite_existing=False,
+                )
+            self.addCleanup(plan.close)
+            self.assertTrue(any(entry.spooled_path is not None for entry in plan.entries))
+            result = e.execute_dump_import_plan(
+                plan, overwrite_existing=False, backup_overwritten=False,
+            )
+            self.assertEqual(result.created, len(sources))
+            for path, data in sources.items():
+                self.assertEqual((base / "imported" / path).read_bytes(), data)
+
+            diff = e.load_dump_diff(first, second)
+            self.assertEqual(diff.modified, ["pkg/b.py"])
+            self.assertEqual(diff.unchanged, ["docs/readme.txt", "pkg/a.py"])
+            self.assertIsInstance(diff.old.files, e.SpooledDumpFiles)
+            folders = [Path(snapshot.temporary.name) for snapshot in (diff.old, diff.new)]
+            diff.close()
+            diff.close()
+            self.assertFalse(any(folder.exists() for folder in folders))
+
+    def test_diff_failure_closes_the_already_opened_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            first = Path(temporary) / "first.cold"
+            _write_archive(first, {"a.txt": b"a\n"})
+            real_load = e._load_dump_snapshot
+            opened = []
+
+            def load_then_fail(path):
+                if path != first:
+                    raise ValueError("simulated second archive failure")
+                opened.append(real_load(path))
+                return opened[-1]
+
+            with mock.patch.object(e, "_load_dump_snapshot", new=load_then_fail):
+                with self.assertRaisesRegex(ValueError, "simulated second archive failure"):
+                    e.load_dump_diff(first, first.with_name("second.cold"))
+            self.assertEqual(len(opened), 1)
+            self.assertIsNone(opened[0].temporary)
+
+    def test_mutation_cancel_and_full_disk_preserve_the_previous_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            source = base / "source.py"
+            source.write_bytes(b"value = 1\n")
+            output = base / "out.cold"
+            output.write_bytes(b"previous")
+            payload = FilePayload(source)
+            source.write_bytes(b"value = 2, changed\n")
+            token = threading.Event()
+            token.set()
+            full = OSError(errno.ENOSPC, "No space left on device")
+            for condition, failure, options in (
+                ("mutation", ArchiveError, {}),
+                ("cancel", xrt.ExportCancelled, {"observer": xrt.ExportObserver(cancel_token=token)}),
+                ("full disk", OSError, {}),
+            ):
+                files = {"source.py": payload if condition == "mutation" else b"value = 1\n"}
+                with self.subTest(condition=condition):
+                    with mock.patch.object(cold_one, "zip_write", side_effect=full) if (
+                            condition == "full disk") else mock.MagicMock():
+                        with self.assertRaises(failure):
+                            e._write_cold_dump_atomic(output, files, **options)
+                    self.assertEqual(output.read_bytes(), b"previous")
+                    self.assertEqual(list(base.glob(".out.cold.*.tmp")), [])
 
     def test_text_envelope_reader_rejects_cold_explicitly(self):
         with tempfile.TemporaryDirectory() as temporary:

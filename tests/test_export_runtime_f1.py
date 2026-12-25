@@ -42,7 +42,6 @@ def make_job(root: Path, output: Path, job_id: str = "job") -> xrt.ExportJob:
         export_format=gui.EXPORT_FORMAT_STANDARD,
         compression=gui.EXPORT_COMPRESSION_COLD,
         zip_level=6,
-        cold_level="L5",
         add_timestamp=False,
         keep_old=0,
         keep_original_extension=False,
@@ -118,7 +117,7 @@ class ExportRuntimeTests(unittest.TestCase):
         self.assertEqual(runtime.state, xrt.COMPLETED)
         self.assertEqual(runtime.drain_events()[-1].event_type, "JOB_COMPLETED")
 
-    def test_real_l5_job_runs_through_production_worker(self) -> None:
+    def test_real_cold_job_runs_through_production_worker(self) -> None:
         (self.root / "a.py").write_text("import b\nvalue = 1\n", encoding="utf-8")
         (self.root / "b.py").write_text("name = 'beta'\n", encoding="utf-8")
         runtime = xrt.ExportJobRuntime(
@@ -132,13 +131,11 @@ class ExportRuntimeTests(unittest.TestCase):
             gui._read_cold_files(self.output),
             {"a.py": b"import b\nvalue = 1\n", "b.py": b"name = 'beta'\n"},
         )
-        self.assertIn("l5_context_index_ns", runtime.result.metrics)
+        self.assertIn("archive_serialization_ns", runtime.result.metrics)
 
     def test_post_commit_cleanup_error_does_not_revoke_publication(self) -> None:
         (self.root / "a.py").write_text("value = 1\n", encoding="utf-8")
-        job = replace(
-            make_job(self.root, self.output), add_timestamp=True, cold_level="L3",
-        )
+        job = replace(make_job(self.root, self.output), add_timestamp=True)
         runtime = xrt.ExportJobRuntime(job, gui._execute_export_job)
         with mock.patch.object(
             gui, "cleanup_old_timestamped_outputs", side_effect=OSError("simulated"),
@@ -202,27 +199,23 @@ class AtomicPublicationTests(unittest.TestCase):
         self.assertEqual(self.output.read_bytes(), b"new\n")
         self.assert_no_temporary_files()
 
-    def test_observer_does_not_change_cold_bytes_at_any_level(self) -> None:
+    def test_observer_does_not_change_cold_bytes(self) -> None:
         files = {
             "a.py": b"import b\nvalue = 1\n",
             "b.py": b"name = 'beta'\n",
         }
-        for level in (None, "L3", "L4", "L5"):
-            with self.subTest(level=level):
-                plain = self.root / f"plain-{level}.cold"
-                observed = self.root / f"observed-{level}.cold"
-                gui._write_cold_dump_atomic(plain, files, cold_level=level)
-                metrics = xrt.ExportMetrics()
-                observer = xrt.ExportObserver(metrics=metrics)
-                gui._write_cold_dump_atomic(
-                    observed, files, cold_level=level, observer=observer,
-                )
-                self.assertEqual(plain.read_bytes(), observed.read_bytes())
-                self.assertEqual(gui._read_cold_files(plain), files)
-                self.assertEqual(gui._read_cold_files(observed), files)
-                snapshot = metrics.snapshot()
-                self.assertIn("archive_serialization_ns", snapshot)
-                self.assertIn("max_rss_bytes", snapshot)
+        plain = self.root / "plain.cold"
+        observed = self.root / "observed.cold"
+        gui._write_cold_dump_atomic(plain, files)
+        metrics = xrt.ExportMetrics()
+        observer = xrt.ExportObserver(metrics=metrics)
+        gui._write_cold_dump_atomic(observed, files, observer=observer)
+        self.assertEqual(plain.read_bytes(), observed.read_bytes())
+        self.assertEqual(gui._read_cold_files(plain), files)
+        self.assertEqual(gui._read_cold_files(observed), files)
+        snapshot = metrics.snapshot()
+        self.assertIn("archive_serialization_ns", snapshot)
+        self.assertIn("max_rss_bytes", snapshot)
 
     def test_observer_preserves_ordinary_payloads(self) -> None:
         source = self.root / "source"

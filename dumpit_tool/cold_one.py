@@ -8,10 +8,12 @@ optional bounded lexical filters and line anchors, and an embedded decoder.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import heapq
 import json
 import lzma
+import math
 import os
 import pathlib
 import re
@@ -27,12 +29,14 @@ from dataclasses import dataclass
 from typing import Iterator
 
 FORMAT = "COLD/1"
-COLD_INDEX_FORMAT = "COLD-INDEX/1"
+COLD_INDEX_FORMAT = "COLD-INDEX/2"
 TOKEN_RE = re.compile(rb"[a-z0-9_]+")
 MAX_INDEX_TOKEN = 128
 ANCHOR_LINES = 128
-BLOOM_BYTES = 512
-BLOOM_BITS = BLOOM_BYTES * 8
+# The filter grows with the distinct trigrams of each file, two bits set for each.
+BLOOM_BITS_PER_TRIGRAM = 3
+# With fewer blocks a full scan is already about as fast as reading the filter.
+BLOOM_MIN_BLOCKS = 5
 CHUNK = 64 * 1024
 BLOCK_SIZE = 2 * 1024 * 1024
 ZIP_STAMP = (1980, 1, 1, 0, 0, 0)
@@ -99,18 +103,16 @@ def pack(root: pathlib.Path, output: pathlib.Path, block_bytes: int = BLOCK_SIZE
                             handle, block_bytes=block_bytes, level=level)
 
 
-def _trigram_bits(a: int, b: int, c: int):
-    value = (a << 16) | (b << 8) | c
-    mixed = (value * 0x9E3779B1) & 0xFFFFFFFF
-    mixed ^= mixed >> 16
-    return mixed & (BLOOM_BITS - 1), ((mixed * 0x85EBCA6B) ^ (mixed >> 11)) & (BLOOM_BITS - 1)
+@functools.lru_cache(maxsize=65536)
+def _trigram_hashes(trigram: bytes):
+    """Two hashes of a trigram; a filter of N bits uses them modulo N."""
+    mixed = (int.from_bytes(trigram, "big") * 0x9E3779B1) & 0xFFFFFFFF
+    mixed ^= mixed >> 15
+    return mixed, ((mixed * 0x85EBCA6B) & 0xFFFFFFFF) ^ (mixed >> 13)
 
 
-def _bloom_query_positions(needle: bytes):
-    bits = set()
-    for i in range(len(needle) - 2):
-        bits.update(_trigram_bits(needle[i], needle[i + 1], needle[i + 2]))
-    return sorted(bits)
+def _token_trigrams(token: bytes):
+    return {token[i:i + 3] for i in range(len(token) - 2)}
 
 
 class _ColdIndexBuilder:
@@ -138,8 +140,8 @@ class _ColdIndexBuilder:
         self.complete = True
         self.byte_offset = 0
         self.line = 1
-        self.bloom_mask = bytearray(BLOOM_BYTES)
-        self.bloom_seen = set()
+        self.trigrams = set()    # At most 37 ** 3: tokens use [a-z0-9_].
+        self.tokens_seen = set()
 
     def begin_file(self, file_id):
         self.file_id = file_id
@@ -147,21 +149,17 @@ class _ColdIndexBuilder:
         self.complete = True
         self.byte_offset = 0
         self.line = 1
-        self.bloom_mask = bytearray(BLOOM_BYTES)
-        self.bloom_seen = set()
+        self.trigrams = set()    # At most 37 ** 3: tokens use [a-z0-9_].
+        self.tokens_seen = set()
 
     def _emit(self, token):
         if len(token) > MAX_INDEX_TOKEN:
             self.complete = False
         elif len(token) >= 3 and self.complete:
-            if token not in self.bloom_seen:
-                if len(self.bloom_seen) < 8192:
-                    self.bloom_seen.add(token)
-                mask = self.bloom_mask
-                for i in range(len(token) - 2):
-                    bit_a, bit_b = _trigram_bits(token[i], token[i + 1], token[i + 2])
-                    mask[bit_a >> 3] |= 1 << (bit_a & 7)
-                    mask[bit_b >> 3] |= 1 << (bit_b & 7)
+            if token not in self.tokens_seen:
+                if len(self.tokens_seen) < 8192:
+                    self.tokens_seen.add(token)
+                self.trigrams.update(_token_trigrams(token))
 
     def feed(self, chunk):
         # Anchors remain valid even if the lexical index is incomplete.
@@ -198,11 +196,17 @@ class _ColdIndexBuilder:
             self._emit(self.buffer)
         if not self.complete:
             self.unindexed.append(self.file_id)
+            self.trigrams.clear()
+        mask = bytearray((len(self.trigrams) * BLOOM_BITS_PER_TRIGRAM + 7) // 8)
+        for trigram in self.trigrams:
+            for value in _trigram_hashes(trigram):
+                bit = value % (len(mask) * 8)
+                mask[bit >> 3] |= 1 << (bit & 7)
         self.connection.execute("INSERT INTO bloom(file_id,mask) VALUES(?,?)",
-                                (self.file_id, bytes(self.bloom_mask)))
+                                (self.file_id, bytes(mask)))
         self.buffer = b""
-        self.bloom_mask = None
-        self.bloom_seen = None
+        self.trigrams = None
+        self.tokens_seen = None
         self.connection.commit()
 
     def _make_index(self, path, sql, encode_row):
@@ -224,21 +228,29 @@ class _ColdIndexBuilder:
                 "stored_bytes": path.stat().st_size}
 
     def _make_bloom(self, path):
+        """Write every mask length (two bytes each), then the masks, in file order."""
         digest = hashlib.sha256()
         amount = 0
         rows = 0
         compressor = zlib.compressobj(6)
         with path.open("wb") as dest:
-            for file_id, mask in self.connection.execute("SELECT file_id,mask FROM bloom ORDER BY file_id"):
-                if file_id != rows or len(mask) != BLOOM_BYTES:
+            def write(data):
+                nonlocal amount
+                amount += len(data)
+                digest.update(data)
+                dest.write(compressor.compress(data))
+
+            for file_id, size in self.connection.execute(
+                    "SELECT file_id,LENGTH(mask) FROM bloom ORDER BY file_id"):
+                if file_id != rows:
                     raise ArchiveError("Inconsistent COLD bloom files")
                 rows += 1
-                amount += len(mask)
-                digest.update(mask)
-                dest.write(compressor.compress(mask))
+                write(size.to_bytes(2, "big"))
+            for (mask,) in self.connection.execute("SELECT mask FROM bloom ORDER BY file_id"):
+                write(mask)
             dest.write(compressor.flush())
         return {"sha256": digest.hexdigest(), "rows": rows, "raw_bytes": amount,
-                "stored_bytes": path.stat().st_size, "bits_per_file": BLOOM_BITS}
+                "stored_bytes": path.stat().st_size, "bits_per_trigram": BLOOM_BITS_PER_TRIGRAM}
 
     def finish_indexes(self, directory):
         self.connection.commit()
@@ -255,25 +267,27 @@ class _ColdIndexBuilder:
         if self.observer is not None:
             self.observer.phase_completed("cold_index", self.total_rows,
                                           self.total_rows, "rows")
-        return None, None, anchors, anchors_meta, bloom, bloom_meta
+        return anchors, anchors_meta, bloom, bloom_meta
 
     def close(self):
         self.connection.close()
 
 
-def _add_index_to_archive(output, one_bytes, indexer, temp_dir, file_count):
+def _add_index_to_archive(output, one_bytes, indexer, temp_dir, file_count, block_count):
     """Keep optional navigation indexes within twice the decoder-equipped base.
 
     The base COLD archive is always complete without optional index members.
     """
-    _terms, _terms_meta, anchors, anchors_meta, bloom, bloom_meta = indexer.finish_indexes(temp_dir)
+    anchors, anchors_meta, bloom, bloom_meta = indexer.finish_indexes(temp_dir)
     source_manifest_hash = None
     output.seek(0)
     with zipfile.ZipFile(output, "r") as base:
         source_manifest_hash = hashlib.sha256(base.read("manifest.json")).hexdigest()
     # Only materialize structures actually used by the decoder.
-    choices = ((False, True, True), (False, False, True), (False, True, False))
-    for _with_terms, with_anchors, with_bloom in choices:
+    choices = ((True, True), (False, True), (True, False))
+    if block_count < BLOOM_MIN_BLOCKS:
+        choices = ((True, False),)
+    for with_anchors, with_bloom in choices:
         if indexer.observer is not None:
             indexer.observer.checkpoint()
         meta = {"format": COLD_INDEX_FORMAT, "source_manifest_sha256": source_manifest_hash,
@@ -426,7 +440,7 @@ def pack_sources(sources, output, *, block_bytes: int = BLOCK_SIZE, level: int =
         one_bytes = output.tell()
         report = {"files": len(files), "raw_bytes": raw_total,
                   "archive_bytes": one_bytes, "blocks": len(blocks), "format": FORMAT}
-        report.update(_add_index_to_archive(output, one_bytes, indexer, temp_dir, len(files)))
+        report.update(_add_index_to_archive(output, one_bytes, indexer, temp_dir, len(files), len(blocks)))
         report["seconds"] = round(time.perf_counter() - start, 3)
         return report
 
@@ -454,13 +468,13 @@ class Reader:
         if "index/metadata.json" in names:
             try:
                 index = json.loads(self.zf.read("index/metadata.json"))
-                if (index["format"] != COLD_INDEX_FORMAT or
-                    index["source_manifest_sha256"] != hashlib.sha256(
+                if index["format"] != COLD_INDEX_FORMAT:
+                    raise ArchiveError(f"Unsupported COLD index format: {index['format']!r}; "
+                                       "use the decoder embedded in the archive")
+                if (index["source_manifest_sha256"] != hashlib.sha256(
                         self.zf.read("manifest.json")).hexdigest() or
                     index["file_count"] != len(manifest["files"])):
                     raise ArchiveError("Invalid COLD index binding")
-                if "terms" in index or "index/terms.xz" in names:
-                    raise ArchiveError("Unsupported redundant terms index")
                 for section, member in (("anchors", "index/anchors.xz"),
                                         ("bloom", "index/bloom.z")):
                     if bool(index.get(section)) != (member in names):
@@ -468,6 +482,13 @@ class Reader:
                 self._cold_index = index
             except (KeyError, ValueError, TypeError) as exc:
                 raise ArchiveError("Invalid COLD index metadata") from exc
+        # Verification covers declared members only, so nothing else may be present.
+        declared = {"manifest.json", "__main__.py", *(block["name"] for block in self.blocks)}
+        if self._cold_index is not None:
+            declared.update(("index/metadata.json", "index/anchors.xz", "index/bloom.z"))
+        undeclared = sorted(set(names) - declared)
+        if undeclared:
+            raise ArchiveError(f"Undeclared archive members: {undeclared[:5]}")
         self.files = {}
         self._cached_block_id = None
         self._cached_block = b""
@@ -605,39 +626,38 @@ class Reader:
             not self._cold_index or not self._cold_index.get("bloom")):
             return None
         expected = self._cold_index["bloom"]
-        if expected.get("bits_per_file") != BLOOM_BITS:
-            raise ArchiveError("Unsupported COLD bloom width")
-        positions = _bloom_query_positions(needle)
+        hashes = sorted({value for trigram in _token_trigrams(needle)
+                         for value in _trigram_hashes(trigram)})
+        ordered = tuple(self.files)
+        if expected["rows"] != len(ordered):
+            raise ArchiveError("COLD bloom count differs from manifest")
         candidates = set()
         digest = hashlib.sha256()
         decompressor = zlib.decompressobj()
-        buffer = bytearray()
-        count = 0
-        ordered = tuple(self.files)
         try:
             with self.zf.open("index/bloom.z") as source:
-                while True:
-                    compressed = source.read(CHUNK)
-                    if not compressed:
-                        break
-                    while compressed:
-                        buffer.extend(decompressor.decompress(compressed, 8 * BLOOM_BYTES))
-                        compressed = decompressor.unconsumed_tail
-                        while len(buffer) >= BLOOM_BYTES:
-                            mask = memoryview(buffer)[:BLOOM_BYTES]
-                            digest.update(mask)
-                            if count >= len(ordered):
-                                raise ArchiveError("COLD bloom count exceeds manifest")
-                            if all(mask[bit >> 3] & (1 << (bit & 7)) for bit in positions):
-                                candidates.add(ordered[count])
-                            mask.release()
-                            del buffer[:BLOOM_BYTES]
-                            count += 1
-                buffer.extend(decompressor.flush())
+                def read(amount):
+                    """Return exactly amount decompressed bytes."""
+                    data = b""
+                    while len(data) < amount:
+                        pending = decompressor.unconsumed_tail or source.read(CHUNK)
+                        part = decompressor.decompress(pending, amount - len(data))
+                        if not part and not pending:
+                            raise ArchiveError("Truncated COLD bloom index")
+                        data += part
+                    digest.update(data)
+                    return data
+
+                sizes = read(2 * len(ordered))
+                for i, name in enumerate(ordered):
+                    mask = read(int.from_bytes(sizes[2 * i:2 * i + 2], "big"))
+                    bits = len(mask) * 8
+                    if bits and all(mask[value % bits >> 3] >> (value % bits & 7) & 1 for value in hashes):
+                        candidates.add(name)
+                extra = decompressor.decompress(decompressor.unconsumed_tail + source.read())
         except (OSError, EOFError, zipfile.BadZipFile, zlib.error) as exc:
             raise ArchiveError("Corrupt COLD bloom index") from exc
-        if (buffer or not decompressor.eof or decompressor.unused_data or
-            count != expected["rows"] or count != len(ordered) or
+        if (extra or not decompressor.eof or decompressor.unused_data or
             digest.hexdigest() != expected["sha256"]):
             raise ArchiveError("COLD bloom index integrity failure")
         for file_id in self._cold_index["unindexed_files"]:
@@ -677,13 +697,15 @@ class Reader:
         return anchor
 
     def iter_lines(self, path: str, max_line_bytes: int = 256 * 1024,
-                   start_line: int = 1):
+                   start_line: int = 1, position=None):
         """Yield (line number, byte start, prefix bytes, truncated), bounded by
         max_line_bytes; continued scanning consumes the entire source.
+
+        position is a known (line number, byte start) pair to resume from.
         """
         if start_line < 1:
             raise ArchiveError("Invalid starting line")
-        line_num, current_start = self._nearest_anchor(path, start_line)
+        line_num, current_start = position or self._nearest_anchor(path, start_line)
         cursor = current_start
         current = bytearray()
         truncated = False
@@ -768,34 +790,76 @@ def matches(reader, pattern: str, prefix: str = "", limit: int = 25,
             "verification": "decoded_blocks_sha256"}
 
 
-def outline(reader, path, limit=100, window_lines=100):
+OUTLINE_KINDS = ("window_anchor", "indentation_header_candidate", "delimiter_header_candidate",
+                 "heading_candidate", "delimiter_open", "colon_header_candidate", "delimiter_close")
+
+
+def _outline_line(raw, truncated):
+    """Return (stripped text, indentation, truncated) of one source line."""
+    whole = raw.decode("utf-8", "replace").rstrip("\r\n")
+    return whole.strip(), len(whole) - len(whole.lstrip()), truncated
+
+
+def _outline_binding(reader, path, window_lines):
+    """Tie a cursor to the exact file content and to the outline parameters."""
+    source = reader.files[path]
+    return hashlib.sha256(canonical_json([path, source["sha256"], window_lines])).hexdigest()[:12]
+
+
+def _outline_resume(reader, path, cursor, binding):
+    """Decode a cursor and check that it points at real line starts of this file."""
+    try:
+        tag, *numbers = cursor.split(".")
+        line, offset, depth, prev_line, prev_offset, last_line, last_kind, skip = map(int, numbers)
+        size = reader.files[path]["size"]
+        if (tag != binding or not 0 <= prev_line < line or not 0 <= prev_offset <= offset < size or
+                depth < 0 or last_line < 0 or not 0 <= last_kind < len(OUTLINE_KINDS) or skip < 0):
+            raise ValueError("Cursor out of range")
+        for start in (offset, prev_offset):
+            if start and b"".join(reader.iter_file(path, start - 1, 1)) != b"\n":
+                raise ValueError("Cursor is not at a line start")
+    except (AttributeError, ValueError) as exc:
+        raise ArchiveError("Invalid outline cursor for this file") from exc
+    previous = None
+    if prev_line:
+        number, start, raw, truncated = next(reader.iter_lines(path, position=(prev_line, prev_offset)))
+        previous = (number, start, *_outline_line(raw, truncated))
+    last_emitted = (last_line, OUTLINE_KINDS[last_kind]) if last_line else None
+    return (line, offset), depth, previous, last_emitted, skip
+
+
+def outline(reader, path, limit=100, window_lines=100, cursor=None):
     """Domain-independent structure *candidates*, never parser assertions.
 
     Recognizes headings, indentation transitions, delimiter openings and
     fallback line windows so unknown formats remain navigable.
+
+    A partial answer carries next_cursor: the scan state before the line where
+    the page ended. Pages of any size, joined in order, equal the full outline.
     """
     if limit <= 0 or window_lines <= 0:
         raise ArchiveError("Invalid outline limit")
+    if path not in reader.files:
+        raise ArchiveError(f"Unknown source: {path}")
+    binding = _outline_binding(reader, path, window_lines)
+    position, depth, previous, last_emitted, skip = (1, 0), 0, None, None, 0
+    if cursor is not None:
+        position, depth, previous, last_emitted, skip = _outline_resume(reader, path, cursor, binding)
     candidates = []
-    depth = 0
-    previous = None
-    last_emitted = None
-    last_line = 0
 
     def emit(number, offset, kind, depth_hint, text, trunc, certainty="heuristic"):
         nonlocal last_emitted
         if last_emitted == (number, kind):
             return
-        candidates.append({"line": number, "byte_offset": offset, "kind": kind,
-                           "depth_hint": max(0, depth_hint), "text": text[:180],
-                           "truncated": trunc, "certainty": certainty})
+        found.append({"line": number, "byte_offset": offset, "kind": kind,
+                      "depth_hint": max(0, depth_hint), "text": text[:180],
+                      "truncated": trunc, "certainty": certainty})
         last_emitted = (number, kind)
 
-    for number, offset, raw, truncated in reader.iter_lines(path):
-        last_line = number
-        whole = raw.decode("utf-8", "replace").rstrip("\r\n")
-        line = whole.strip()
-        indent = len(whole) - len(whole.lstrip())
+    for number, offset, raw, truncated in reader.iter_lines(path, position=position):
+        before = depth, previous, last_emitted
+        found = []
+        line, indent, truncated = _outline_line(raw, truncated)
         if not line:
             continue
         heading = (re.match(r"^#{1,6}\s+", line) or
@@ -821,52 +885,417 @@ def outline(reader, path, limit=100, window_lines=100):
             emit(number, offset, "colon_header_candidate", depth, line, truncated)
         elif closer:
             emit(number, offset, "delimiter_close", depth - 1, line, truncated, "observed")
-        if len(candidates) >= limit:
-            return {"path": path, "candidates": candidates[:limit], "complete": False,
+        room = limit - len(candidates)
+        if len(found) - skip > room:
+            depth, previous, last_emitted = before
+            last = last_emitted or (0, OUTLINE_KINDS[0])
+            state = (number, offset, depth, *(previous[:2] if previous else (0, 0)),
+                     last[0], OUTLINE_KINDS.index(last[1]), skip + room)
+            return {"path": path, "candidates": candidates + found[skip:skip + room],
+                    "complete": False, "next_cursor": ".".join((binding, *map(str, state))),
                     "interpretation": "heuristic_or_observed_syntax"}
+        candidates.extend(found[skip:])
+        skip = 0
         if opener:
             depth += 1
         elif closer:
             depth = max(0, depth - 1)
         previous = (number, offset, line, indent, truncated)
-    return {"path": path, "candidates": candidates, "complete": True,
+    return {"path": path, "candidates": candidates, "complete": True, "next_cursor": None,
             "interpretation": "heuristic_or_observed_syntax"}
 
 
-def context(reader, task: str, limit: int = 10, prefix: str = "", max_line_bytes: int = 256 * 1024):
-    terms = sorted(set(re.findall(r"\w+", task.casefold())))
-    if not terms:
-        raise ArchiveError("Task contains no searchable terms")
-    winners = []
-    serial = 0
-    truncated_lines = 0
-    for name in reader.files:
-        if not name.startswith(prefix):
-            continue
-        for n, off, raw, trunc in reader.iter_lines(name, max_line_bytes=max_line_bytes):
-            truncated_lines += int(trunc)
-            candidate = raw.decode("utf-8", "replace")
-            lower = candidate.casefold()
-            present = [term for term in terms if term in lower]
-            if not present:
+# Function words never identify a passage; weak words only break ties.
+CONTEXT_STOPWORDS = frozenset("""
+a an and any are as at be been before being between but by can could did do does doing done each for from
+get gets had happen happened happens has have how i if in into is it its let made make makes me my need of
+off on or our ours out over please shall should show so some such tell than that the their them then there
+these they this those through to too under up upon us use used uses using via want was we were what when
+where which while who whose why will with within without would you your
+a ad agli ai al alla alle allo anche c che chi ci come con cosa cui d da dagli dai dal dalla dalle dallo
+degli dei del dell della delle dello di dopo dov dove e ed era essere fa fanno fare fatta fatte fatti fatto
+gli ha hanno i il in io l la le lo ma mi mostra ne negli nei nel nella nelle nello non o ogni oppure per
+perche perché piu più prima qual quale quali quando quanto quella quelle quelli quello questa queste questi
+questo qui se si sia sono su sua sue sugli sui sul sulla sulle suo tra trova un una uno usa usato vengono
+viene vorrei è
+""".split())
+CONTEXT_WEAK_WORDS = frozenset("""
+class classe classi code codice file files function functions funzione funzioni funziona handle handled
+handles implemented implementata implementato gestisce gestita gestito gestiti method methods metodo metodi
+module modules modulo moduli part parte place project progetto work works
+""".split())
+CONTEXT_WEAK_WEIGHT = 0.25
+CONTEXT_STEM_QUALITY = 0.85
+CONTEXT_IDENTIFIER_WEIGHT = 1.0
+CONTEXT_DEFINITION_WEIGHT = 0.5
+CONTEXT_PAIR_WEIGHT = 0.5
+CONTEXT_EXACT_WEIGHT = 2.0
+CONTEXT_NEARBY_WEIGHT = 0.35
+CONTEXT_PATH_WEIGHT = 0.35
+CONTEXT_SAME_FILE_DECAY = 0.85
+CONTEXT_PASSAGE_LINES = 20
+CONTEXT_PIECE_BYTES = 64 * 1024
+CONTEXT_PIECE_OVERLAP = 512
+CONTEXT_MAX_COPIES = 20
+IDENTIFIER_RE = re.compile(r"\w+")
+WORD_BOUNDARY_RE = re.compile(r"_+|(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])|(?<=[0-9])(?=[A-Z][a-z])")
+DEFINITION_RE = re.compile(
+    r"^\s*(?:(?:export|default|public|private|protected|internal|static|final|abstract|async|override|"
+    r"virtual|local|pub)\s+)*(?:def|class|function|func|fn|sub|procedure|trigger|interface|struct|enum|"
+    r"type|trait|impl|module|namespace|record|table|page|codeunit|report)\s+(?:\d+\s+)?[\"']?(\w+)")
+# (suffix, letters that must remain), longest suffix first.
+STEM_SUFFIXES = tuple(sorted(((suffix, keep) for keep, group in (
+    (3, "izations ization ations ation ators ator ating ated ates ate ings ing ies ied ions ion "
+        "ers er ors or ed es s e y"),
+    (4, "ments ment azioni azione ando ato ata ati"),
+    (5, "are ire ere"),
+    (4, "a i o"),
+) for suffix in group.split()), key=lambda item: -len(item[0])))
+
+
+@functools.lru_cache(maxsize=65536)
+def _stem(word: str) -> str:
+    """Light English/Italian suffix stripping, applied alike to query and corpus."""
+    if not word.isalpha():
+        return word
+    for _ in range(2):
+        if word.endswith(("mission", "missions")):
+            return word[:word.rindex("mission")] + "mit"
+        for suffix, keep in STEM_SUFFIXES:
+            if word.endswith(suffix) and len(word) - len(suffix) >= keep:
+                word = word[:-len(suffix)]
+                break
+        if len(word) > 3 and word[-1] == word[-2] and word[-1] not in "aeiou":
+            word = word[:-1]
+    return word
+
+
+@functools.lru_cache(maxsize=65536)
+def _identifier_words(identifier: str) -> tuple:
+    """Split snake_case and camelCase identifiers into casefolded words."""
+    return tuple(part.casefold() for part in WORD_BOUNDARY_RE.split(identifier) if part)
+
+
+class _ContextQuery:
+    """Weighted terms, adjacent pairs and exact expressions of one request."""
+
+    def __init__(self, task: str):
+        self.exact = []
+        words = []
+        for quoted in re.findall(r"[`\"\u201c]([^`\"\u201c\u201d]{2,200})[`\"\u201d]", task):
+            self._add_exact(quoted.strip())
+        for identifier in IDENTIFIER_RE.findall(task):
+            parts = _identifier_words(identifier)
+            if len(parts) > 1:
+                self._add_exact(identifier)
+            words.extend(parts)
+        if not words:
+            raise ArchiveError("Task contains no searchable terms")
+        content = [word for word in words if word not in CONTEXT_STOPWORDS]
+        self.ignored = sorted({word for word in words if word in CONTEXT_STOPWORDS}) if content else []
+        sequence = content or words
+        self.terms = []
+        self.by_stem = {}
+        self.unspaced = []
+        for word in sequence:
+            stem = _stem(word)
+            if stem not in self.by_stem:
+                self.by_stem[stem] = len(self.terms)
+                self.terms.append(word)
+                if any(char >= "\u2e80" for char in word):
+                    self.unspaced.append((word, len(self.terms) - 1))
+        order = [self.by_stem[_stem(word)] for word in sequence]
+        self.pairs = {frozenset(pair) for pair in zip(order, order[1:]) if pair[0] != pair[1]}
+        self.joined = {}
+        for left, right in zip(sequence, sequence[1:]):
+            self.joined.setdefault(left + right, (self.by_stem[_stem(left)], self.by_stem[_stem(right)]))
+        patterns = sorted({_scan_prefix(stem) for stem in self.by_stem})
+        self.scan = re.compile(b"|".join(patterns))
+        self.lookup = functools.lru_cache(maxsize=65536)(self._lookup)
+
+    def _add_exact(self, expression):
+        folded = expression.casefold()
+        if folded and folded not in self.exact:
+            self.exact.append(folded)
+
+    def _lookup(self, identifier: str):
+        """Return ((term or None, quality) per word) for one corpus identifier."""
+        found = []
+        for word in _identifier_words(identifier):
+            if word in self.joined:
+                found.extend((term, 1.0) for term in self.joined[word])
                 continue
-            score = 10 * len(present) + sum(min(lower.count(t), 4) for t in present)
-            if len(candidate) > 400:
-                score -= 2
-            record = {"path": name, "line": n, "byte_offset": off, "score": score,
-                      "terms": present, "preview": candidate.strip()[:320], "line_truncated": trunc,
-                      "evidence": "lexical_heuristic"}
-            key = (score, -serial)
+            term = self.by_stem.get(_stem(word))
+            if term is not None:
+                found.append((term, 1.0 if word == self.terms[term] else CONTEXT_STEM_QUALITY))
+                continue
+            inside = [term for part, term in self.unspaced if part in word]
+            if inside:
+                found.extend((term, 1.0) for term in inside)
+            elif word not in CONTEXT_STOPWORDS:
+                found.append((None, 0.0))
+        return tuple(found)
+
+
+def _scan_prefix(stem: str) -> bytes:
+    """Byte pattern contained in the lowered form of every word sharing the stem."""
+    prefix = stem[:-1] if stem.endswith("mit") else stem
+    return b"".join(
+        re.escape(char.encode("ascii")) if char.isascii() else
+        b"(?:" + b"|".join(sorted({re.escape(form.encode("utf-8"))
+                                   for form in (char, char.lower(), char.upper())})) + b")"
+        for char in prefix)
+
+
+def _line_pieces(reader, path):
+    """Yield (first line, byte offset, data) covering every byte of the file.
+
+    Data ends on a line break. A longer line is split into overlapping pieces,
+    so it is searched in full with bounded memory.
+    """
+    line, start, pending = 1, 0, b""
+    for chunk in reader.iter_file(path):
+        pending += chunk
+        end = pending.rfind(b"\n") + 1
+        if end:
+            yield line, start, pending[:end]
+            line += pending.count(b"\n", 0, end)
+        elif len(pending) >= CONTEXT_PIECE_BYTES:
+            yield line, start, pending
+            end = len(pending) - CONTEXT_PIECE_OVERLAP
+        start += end
+        pending = pending[end:]
+    if pending:
+        yield line, start, pending
+
+
+def _candidate_lines(reader, path, query):
+    """Yield (line, byte offset, bytes) for every line holding a possible term."""
+    for line, start, data in _line_pieces(reader, path):
+        lowered = data.lower()
+        cursor = counted = 0
+        while True:
+            match = query.scan.search(lowered, cursor)
+            if match is None:
+                break
+            left = data.rfind(b"\n", 0, match.start()) + 1
+            right = data.find(b"\n", match.start())
+            right = len(data) if right < 0 else right
+            line += data.count(b"\n", counted, left)
+            counted = left
+            yield line, start + left, data[left:right]
+            cursor = right + 1
+
+
+def _line_matches(query, text):
+    """Best quality per term, plus the per-identifier matches needed for scoring."""
+    qualities = {}
+    identifiers = []
+    for match in IDENTIFIER_RE.finditer(text):
+        found = query.lookup(match.group())
+        if found:
+            identifiers.append((match.start(), found))
+            for term, quality in found:
+                if term is not None and quality > qualities.get(term, 0.0):
+                    qualities[term] = quality
+    return qualities, identifiers
+
+
+def _exact_weight(weights):
+    """An exact expression outweighs any two separate terms."""
+    return CONTEXT_EXACT_WEIGHT * max(weights)
+
+
+def _score_line(query, weights, text, qualities, identifiers):
+    """Score one line: rare terms, adjacency, identifiers and exact expressions."""
+    score = sum(weights[term] * quality for term, quality in qualities.items())
+    definition = DEFINITION_RE.match(text)
+    defined_at = definition.start(1) if definition else -1
+    best_identifier = 0.0
+    previous = None
+    pairs = set()
+    for start, found in identifiers:
+        inside = {term: quality for term, quality in found if term is not None}
+        if len(inside) > 1 or (inside and start == defined_at):
+            # The share of the name explained by the question is what makes it specific.
+            strength = sum(weights[term] * quality for term, quality in inside.items())
+            strength *= len(inside) / max(len(found), len(inside))
+            factor = CONTEXT_IDENTIFIER_WEIGHT if len(inside) > 1 else 0.0
+            if start == defined_at:
+                factor += CONTEXT_DEFINITION_WEIGHT
+            best_identifier = max(best_identifier, factor * strength)
+        for term, _quality in found:
+            if term is not None and previous is not None and frozenset((previous, term)) in query.pairs:
+                pairs.add(frozenset((previous, term)))
+            previous = term
+    score += best_identifier
+    score += CONTEXT_PAIR_WEIGHT * sum(min(weights[term] for term in pair) for pair in pairs)
+    if query.exact:
+        folded = text.casefold()
+        score += _exact_weight(weights) * sum(item in folded for item in query.exact)
+    return score / (1 + math.log1p(len(text) / 200))
+
+
+def _file_passages(reader, path, query, weights):
+    """Yield the best line of every passage of CONTEXT_PASSAGE_LINES source lines.
+
+    Passages partition the file: each matching line belongs to exactly one of
+    them, so nothing found is lost and only one passage is held in memory.
+    """
+    path_mask = 0
+    for part in IDENTIFIER_RE.findall(path):
+        for term, _quality in query.lookup(part):
+            if term is not None:
+                path_mask |= 1 << term
+
+    def weight_of(mask):
+        return sum(weight for term, weight in enumerate(weights) if mask >> term & 1)
+
+    def best(passage):
+        together = 0
+        for item in passage:
+            together |= item[3]
+        top = None
+        for score, line, offset, mask, text in passage:
+            score += CONTEXT_NEARBY_WEIGHT * weight_of(together & ~mask)
+            score += CONTEXT_PATH_WEIGHT * weight_of(path_mask & ~mask)
+            if top is None or score > top["score"]:
+                top = {"score": score, "line": line, "offset": offset, "mask": mask, "text": text}
+        top.update(nearby=together & ~top["mask"], first=passage[0][1], last=passage[-1][1],
+                   lines=len({item[1] for item in passage}))
+        return top
+
+    passage = []
+    number = -1
+    for line, offset, raw in _candidate_lines(reader, path, query):
+        text = raw.decode("utf-8", "replace")
+        qualities, identifiers = _line_matches(query, text)
+        if not qualities:
+            continue
+        if passage and (line - 1) // CONTEXT_PASSAGE_LINES != number:
+            yield best(passage)
+            passage = []
+        number = (line - 1) // CONTEXT_PASSAGE_LINES
+        mask = sum(1 << term for term in qualities)
+        entry = (_score_line(query, weights, text, qualities, identifiers), line, offset, mask, text)
+        if passage and passage[-1][1] == line:
+            # Overlapping pieces of one very long line: keep the best piece.
+            if entry[0] > passage[-1][0]:
+                passage[-1] = entry
+        else:
+            passage.append(entry)
+    if passage:
+        yield best(passage)
+
+
+def _context_preview(query, text, width=320):
+    """Cut a long line around its densest group of terms, not at its start."""
+    if len(text) > width:
+        found = []
+        for match in IDENTIFIER_RE.finditer(text):
+            terms = {term for term, _quality in query.lookup(match.group()) if term is not None}
+            if terms:
+                found.append((match.start(), terms))
+        best, left = 0, 0
+        for i, (position, _terms) in enumerate(found):
+            group = set()
+            for start, terms in found[i:i + 64]:
+                if start >= position + width - 40:
+                    break
+                group |= terms
+            if len(group) > best:
+                best, left = len(group), max(0, position - 40)
+        text = text[left:left + width]
+    return text.strip()
+
+
+def context(reader, task: str, limit: int = 10, prefix: str = "", start: int = 0):
+    """Rank passages for a request in ordinary language, without a semantic index.
+
+    Every selected file is searched in full, twice: first to learn how rare each
+    term is in this corpus, then to score. Equal passages found in several files
+    are returned once, with their other locations in "copies".
+    """
+    if limit <= 0 or start < 0:
+        raise ArchiveError("Invalid context limit or start")
+    query = _ContextQuery(task)
+    names = [name for name in reader.files if name.startswith(prefix)]
+    lines_with = [0] * len(query.terms)
+    matched_files = {}
+    for name in names:
+        present = 0
+        for _line, _offset, raw in _candidate_lines(reader, name, query):
+            qualities, _identifiers = _line_matches(query, raw.decode("utf-8", "replace"))
+            for term in qualities:
+                lines_with[term] += 1
+                present |= 1 << term
+        if present:
+            matched_files[name] = present
+    # Rarity against a nominal 40-byte line: no separate line count is needed.
+    nominal_lines = 1 + sum(reader.files[name]["size"] for name in names) // 40
+    weights = [math.log1p(nominal_lines / count) if count else 0.0 for count in lines_with]
+    weights = [weight * (CONTEXT_WEAK_WEIGHT if term in CONTEXT_WEAK_WORDS and len(weights) > 1 else 1.0)
+               for weight, term in zip(weights, query.terms)]
+
+    wanted = start + limit
+    winners = []    # Heap of (score, -serial, key), never more than wanted.
+    records = {}    # The same passages by key; equal ones only add a location.
+    serial = 0
+    dropped = False
+
+    def term_names(mask):
+        return [term for i, term in enumerate(query.terms) if mask >> i & 1]
+
+    exact_bonus = _exact_weight(weights) * len(query.exact)
+    for name, present in matched_files.items():
+        reachable = [weight if present >> term & 1 else 0.0 for term, weight in enumerate(weights)]
+        ceiling = (sum(reachable) * (1 + CONTEXT_IDENTIFIER_WEIGHT + CONTEXT_DEFINITION_WEIGHT) +
+                   CONTEXT_PATH_WEIGHT * sum(weights) + exact_bonus +
+                   CONTEXT_PAIR_WEIGHT * sum(min(reachable[term] for term in pair) for pair in query.pairs))
+        if len(winners) == wanted and round(ceiling, 3) < winners[0][0]:
+            dropped = True      # No passage of this file can enter the page.
+            continue
+        found = []
+        for passage in _file_passages(reader, name, query, weights):
+            item = (passage["score"], -passage["line"], passage)
+            if len(found) < wanted:
+                heapq.heappush(found, item)
+                continue
+            dropped = True
+            if item[:2] > found[0][:2]:
+                heapq.heapreplace(found, item)
+        # Later passages of one file weigh less, so one file cannot fill the page.
+        for rank, (score, _line, passage) in enumerate(sorted(found, key=lambda item: item[:2], reverse=True)):
+            score = round(score * CONTEXT_SAME_FILE_DECAY ** rank, 3)
             serial += 1
-            if len(winners) < limit:
-                heapq.heappush(winners, (key, record))
-            elif key > winners[0][0]:
-                heapq.heapreplace(winners, (key, record))
-    ordered = [v for _, v in sorted(winners, key=lambda x: x[0], reverse=True)]
-    return {"task": task, "terms": terms, "results": ordered,
+            key = (score, passage["mask"], passage["nearby"], passage["text"].strip())
+            if key in records:
+                records[key]["copy_count"] += 1
+                if len(records[key]["copies"]) < CONTEXT_MAX_COPIES:
+                    records[key]["copies"].append({"path": name, "line": passage["line"]})
+                continue
+            if len(winners) == wanted:
+                dropped = True
+                if (score, -serial) < winners[0][:2]:
+                    continue
+                del records[heapq.heappop(winners)[2]]
+            heapq.heappush(winners, (score, -serial, key))
+            records[key] = {"path": name, "line": passage["line"], "byte_offset": passage["offset"],
+                            "score": score, "terms": term_names(passage["mask"]),
+                            "nearby_terms": term_names(passage["nearby"]),
+                            "passage": {"first_line": passage["first"], "last_line": passage["last"],
+                                        "matching_lines": passage["lines"]},
+                            "preview": _context_preview(query, passage["text"]),
+                            "copies": [], "copy_count": 0, "evidence": "lexical_heuristic"}
+    ordered = [records[key] for _score, _serial, key in sorted(winners, reverse=True)]
+    return {"task": task, "terms": query.terms, "ignored_terms": query.ignored,
+            "term_statistics": [{"term": term, "matching_lines": count, "weight": round(weight, 3)}
+                                for term, count, weight in zip(query.terms, lines_with, weights)],
+            "results": ordered[start:], "next_start": start + limit if dropped else None,
+            "complete": not dropped, "searched_files": len(names),
+            "matched_files": len(matched_files),
             "retrieval": "on_demand", "semantic_dependencies": "not_asserted",
-            "coverage": "partial_long_lines" if truncated_lines else "complete_lines",
-            "truncated_lines": truncated_lines}
+            "coverage": "all_source_bytes"}
 
 
 def parse_cli():
@@ -884,8 +1313,10 @@ def parse_cli():
             cmd.add_argument("--prefix", default="")
         if name in ("find", "outline", "context", "list", "lines"):
             cmd.add_argument("--limit", type=int, default=30)
-        if name == "find":
+        if name in ("find", "context"):
             cmd.add_argument("--start", type=int, default=0)
+        if name == "outline":
+            cmd.add_argument("--cursor")
         if name == "cat":
             cmd.add_argument("--offset", type=int, default=0)
             cmd.add_argument("--length", type=int)
@@ -940,9 +1371,9 @@ def main():
         elif a.command == "find":
             output = matches(r, a.query, a.prefix, a.limit, a.start)
         elif a.command == "outline":
-            output = outline(r, a.path, a.limit)
+            output = outline(r, a.path, a.limit, cursor=a.cursor)
         elif a.command == "context":
-            output = context(r, a.query, a.limit, a.prefix)
+            output = context(r, a.query, a.limit, a.prefix, a.start)
         elif a.command == "verify":
             output = r.verify_all()
         else:

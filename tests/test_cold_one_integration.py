@@ -1,4 +1,4 @@
-"""Focused COLD-ONE integration tests against DumpIt's productive export route."""
+"""Focused COLD integration tests against DumpIt's productive export route."""
 import hashlib
 import json
 import subprocess
@@ -23,7 +23,7 @@ class ColdOneIntegrationTests(unittest.TestCase):
         (self.root / "nested" / "manual.md").write_bytes('## Titolo\nArticolo 12\n'.encode('utf-8'))
         (self.root / "binary.bin").write_bytes(b'\x00\xff\xfe')
         (self.root / "exclude.log").write_bytes(b'do not index\n')
-        self.output = Path(self.temp.name) / "out_ONE.txt.cold"
+        self.output = Path(self.temp.name) / "out.txt.cold"
 
     def tearDown(self):
         self.temp.cleanup()
@@ -37,7 +37,6 @@ class ColdOneIntegrationTests(unittest.TestCase):
             skip_binary=skip_binary,
             header_full_path=False,
             compression="cold",
-            cold_level="ONE",
             observer=observer,
         )
 
@@ -52,11 +51,8 @@ class ColdOneIntegrationTests(unittest.TestCase):
                 expected = (self.root / path).read_bytes()
                 self.assertEqual(b"".join(r.iter_file(path)), expected)
                 self.assertEqual(r.files[path]["sha256"], hashlib.sha256(expected).hexdigest())
-        decoder = self.output.with_name("decoder.txt")
-        gui.export_cold_decoder_bundle(decoder, cold_level="ONE")
-        self.assertIn('COLD-ONE/0', decoder.read_text(encoding='utf8'))
         result = subprocess.run(
-            [sys.executable, str(decoder), 'info', str(self.output)],
+            [sys.executable, str(self.output), 'info'],
             check=True, capture_output=True, text=True,
         )
         self.assertEqual(json.loads(result.stdout)['file_count'], 3)
@@ -92,7 +88,7 @@ class ColdOneIntegrationTests(unittest.TestCase):
             (self.root / f'c{i:03d}.py').write_text('pass\n', encoding='utf8')
         token = threading.Event()
         def callback(event):
-            if event.phase == 'cold_one_blocks' and event.completed_units and event.completed_units >= 32:
+            if event.phase == 'cold_blocks' and event.completed_units and event.completed_units >= 32:
                 token.set()
         observer = ExportObserver(callback=callback, cancel_token=token)
         with self.assertRaises(ExportCancelled):
@@ -100,15 +96,13 @@ class ColdOneIntegrationTests(unittest.TestCase):
         self.assertFalse(self.output.exists())
         self.assertEqual(list(self.output.parent.glob('.*.tmp')), [])
 
-    def test_filename_and_profile_compatibility(self):
-        self.assertEqual(gui.normalize_cold_level('ONE — Compact archive, on-demand navigation'), 'ONE')
+    def test_timestamped_filename(self):
         stamped = gui.resolve_export_output_path(
             self.root, str(self.root / 'project.txt'), True,
-            export_format='llm', compression='cold', cold_level='ONE',
+            export_format='llm', compression='cold',
         )
-        self.assertTrue(stamped.name.endswith('_ONE.txt.cold'))
+        self.assertRegex(stamped.name, r'^project_LLM_\d{4}-\d{2}-\d{2}_\d{6}\.txt\.cold$')
         self.assertTrue(gui.timestamped_output_regex(stamped).match(stamped.name))
-        self.assertEqual(gui.normalize_cold_level('L5'), 'L5')
 
 
 if __name__ == '__main__':

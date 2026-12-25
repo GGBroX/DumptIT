@@ -31,7 +31,7 @@ jobs:
 
       - name: Build
         run: |
-          pyinstaller -F -w -n DumpIt --add-data "dumpit_tool/__init__.py:dumpit_tool" --add-data "dumpit_tool/cold_codec.py:dumpit_tool" --add-data "dumpit_tool/cold_unicode_15_1.py:dumpit_tool" exporter_gui.py
+          pyinstaller -F -w -n DumpIt --add-data "dumpit_tool/__init__.py:dumpit_tool" exporter_gui.py
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

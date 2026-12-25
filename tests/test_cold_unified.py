@@ -7,9 +7,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
 import exporter_gui as gui
+from dumpit_tool import cold_one
 from dumpit_tool.cold_one import Reader, ArchiveError, pack_sources, matches
 
 
@@ -72,9 +74,8 @@ class UnifiedColdTests(unittest.TestCase):
             Reader(broken)
 
     def test_index_corruption_detected_by_verify(self):
-        with zipfile.ZipFile(self.archive) as src:
-            if 'index/bloom.z' not in src.namelist():
-                self.skipTest('No index selected within archive budget')
+        with self.archive.open('w+b') as out, mock.patch.object(cold_one,'BLOOM_MIN_BLOCKS',1):
+            self.assertTrue(pack_sources(self.sources,out)['bloom_indexed'])
         broken=self.root/'index_corrupt.cold'
         with zipfile.ZipFile(self.archive) as src,zipfile.ZipFile(broken,'w') as dst:
             for item in src.infolist():

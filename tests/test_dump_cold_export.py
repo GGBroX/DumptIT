@@ -1,4 +1,4 @@
-"""DUMP-COLD-01-B export and profile integration tests, standard library only."""
+"""COLD export and profile integration tests, standard library only."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ except ImportError:
     sys.modules["tkinter"] = _tkinter
 
 import exporter_gui as e
-from dumpit_tool import cold_codec as cold
+from dumpit_tool import cold_one
 
 
 class _Var:
@@ -106,7 +106,7 @@ class ColdExportTests(unittest.TestCase):
             root.mkdir()
             raw = root / "result.txt"
             out = e.resolve_export_output_path(root, str(raw), False, "llm", "cold")
-            self.assertEqual(out.name, "result_LLM_L5.txt.cold")
+            self.assertEqual(out.name, "result_LLM.txt.cold")
             self.assertEqual(
                 e.resolve_export_output_path(root, str(out), False, "llm", "cold"),
                 out,
@@ -119,14 +119,16 @@ class ColdExportTests(unittest.TestCase):
                 e.resolve_export_output_path(root, str(out), False, "llm", "none").name,
                 "result_LLM.txt",
             )
+            # Names saved while COLD still had levels lose the level suffix.
             self.assertEqual(
-                e.resolve_export_output_path(root, str(out), True, "llm", "cold").name.split("_")[-1],
-                "L5.txt.cold",
+                e.resolve_export_output_path(
+                    root, str(root / "result_LLM_L5.txt.cold"), False, "llm", "cold"),
+                out,
             )
             stamped = e.add_timestamp_to_output_path(
                 out, datetime(2026, 12, 20, 12, 16, 25)
             )
-            self.assertEqual(stamped.name, "result_LLM_L5_2026-12-20_121625.txt.cold")
+            self.assertEqual(stamped.name, "result_LLM_2026-12-20_121625.txt.cold")
 
             app = object.__new__(e.DumpItApp)
             app._cp = configparser.ConfigParser()
@@ -168,15 +170,12 @@ class ColdExportTests(unittest.TestCase):
             second = base / "second.cold"
             self.assertEqual(_export(root, first, zip_level="not-used"), (3, 0))
             self.assertEqual(_export(root, second), (3, 0))
-            self.assertTrue(first.read_bytes().startswith(cold.MAGIC))
-            self.assertEqual(first.read_bytes(), cold.encode_cold(files, method="zlib"))
             self.assertEqual(first.read_bytes(), second.read_bytes())
-            with first.open("rb") as stream:
-                report = cold.verify_cold(stream)
-            self.assertEqual(report["verification_scope"], "FULL")
-            for name, expected in files.items():
-                with first.open("rb") as stream:
-                    self.assertEqual(cold.extract_cold(stream, name), expected)
+            with cold_one.Reader(first) as reader:
+                self.assertTrue(reader.verify_all()["verified"])
+                self.assertEqual(set(reader.files), set(files))
+                for name, expected in files.items():
+                    self.assertEqual(b"".join(reader.iter_file(name)), expected)
 
     def test_failed_cold_write_is_atomic(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -186,7 +185,7 @@ class ColdExportTests(unittest.TestCase):
             (root / "a.py").write_bytes(b"pass\n")
             out = base / "existing.cold"
             out.write_bytes(b"untouched original")
-            with mock.patch.object(e, "write_cold", side_effect=OSError("simulated COLD failure")):
+            with mock.patch.object(cold_one, "pack_sources", side_effect=OSError("simulated COLD failure")):
                 with self.assertRaisesRegex(OSError, "simulated COLD failure"):
                     _export(root, out)
             self.assertEqual(out.read_bytes(), b"untouched original")
@@ -241,7 +240,7 @@ class ColdExportTests(unittest.TestCase):
             app.export_compression = _Var("cold")
             app._parse_timestamp_keep_old = lambda: 10
             settings = e.DumpItApp._get_current_ui_export_settings(app)
-            self.assertEqual(settings[1].name, "watch_LLM_L5.txt.cold")
+            self.assertEqual(settings[1].name, "watch_LLM.txt.cold")
 
 
 if __name__ == "__main__":

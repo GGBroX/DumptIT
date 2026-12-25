@@ -78,7 +78,6 @@ _DUMP_COMPRESSION_SUFFIXES = (".zip", ".xz", ".cold")
 
 
 from dumpit_tool.readable_codec import MAGIC as DUMP_READABLE_MAGIC, encode_readable, decode_readable
-from dumpit_tool.cold_codec import MAGIC as DUMP_COLD_MAGIC, decode_cold, write_cold
 from dumpit_tool import export_runtime as xrt
 
 
@@ -277,58 +276,13 @@ def cold_decoder_sidecar_path(out_path: Path) -> Path:
     return out_path.with_name(f"{out_path.name}.decoder.txt")
 
 
-def _optimize_oversize_cold_l5(
-    temporary: Path, *, observer: xrt.ExportObserver,
-) -> dict[str, object] | None:
-    """Optimize an oversize temporary L5 archive without publishing it directly."""
-    original_bytes = temporary.stat().st_size
-    if original_bytes <= COLD_L5_MAX_ARCHIVE_BYTES:
-        return None
-    from dumpit_tool.cold_block_optimizer import optimize_cold2_file
-    optimized: Path | None = None
-    observer.checkpoint()
-    observer.phase_started("l5_block_optimization", total_units=1, unit_name="state")
-    try:
-        with observer.measure("l5_block_optimization_ns"):
-            with tempfile.NamedTemporaryFile(
-                mode="wb", dir=temporary.parent, prefix=f".{temporary.name}.optimized.",
-                suffix=".tmp", delete=False,
-            ) as handle:
-                optimized = Path(handle.name)
-            report = optimize_cold2_file(temporary, optimized, observer=observer)
-        optimized_bytes = optimized.stat().st_size
-        if optimized_bytes != report["output_bytes"]:
-            raise ValueError("L5 optimizer report differs from the optimized output size")
-        if optimized_bytes > COLD_L5_MAX_ARCHIVE_BYTES:
-            raise ValueError(
-                f"L5 archive exceeds {COLD_L5_MAX_ARCHIVE_BYTES} bytes after "
-                f"lossless optimization: {optimized_bytes}"
-            )
-        observer.set_metric("archive_bytes_before_optimization", original_bytes)
-        observer.set_metric("archive_bytes", optimized_bytes)
-        observer.set_metric("l5_optimization_reduction_bytes", original_bytes - optimized_bytes)
-        observer.set_metric("l5_metadata_block_count", report["blocks"])
-        observer.checkpoint()
-        os.replace(optimized, temporary)
-        optimized = None
-        observer.phase_completed("l5_block_optimization", 1, 1, "state")
-        return report
-    finally:
-        if optimized is not None:
-            optimized.unlink(missing_ok=True)
-
-
 def _write_cold_one_atomic(
     out_path: Path, files: dict[str, object], *,
     observer: xrt.ExportObserver | None = None,
 ) -> None:
     """Publish the single self-decoding COLD archive atomically."""
     from dumpit_tool.cold_one import pack_sources
-    from dumpit_tool.cold_levels import is_cold_metadata_path
     observer = observer or xrt.ExportObserver()
-    for name in files:
-        if is_cold_metadata_path(name):
-            raise ValueError(f"Reserved COLD path conflicts with project source: {name}")
     ensure_parent_dir(out_path)
     temporary: Path | None = None
     observer.phase_started("cold_blocks", len(files), "files")
@@ -3884,8 +3838,8 @@ def export_to_file(
         )
         observer.phase_completed("source_discovery", len(paths), len(paths), "files")
         observer.phase_started("source_loading", len(paths), "files")
-        # Every COLD/2 level reuses the same captured file identities. Readable/1
-        # retains its established resident encoding path.
+        # COLD streams captured file identities. Readable/1 retains its
+        # established resident encoding path.
         stream_cold = compression == EXPORT_COMPRESSION_COLD
         content_by_path: dict[str, object] = {}
         with observer.measure("source_read_ns"):
@@ -4251,11 +4205,8 @@ def build_dump_import_plan(
         try:
             temporary = tempfile.TemporaryDirectory(prefix="dumpit-cold-import-")
             resident_remaining = COLD_STREAM_RESIDENT_BYTES
-            from dumpit_tool.cold_levels import is_cold_metadata_path
             with stream:
                 for header_path, size, sha256 in reader.files():
-                    if is_cold_metadata_path(header_path):
-                        continue
                     if size <= resident_remaining:
                         data = _materialize_cold_payload(
                             reader, header_path, size, sha256,
@@ -4442,11 +4393,8 @@ def _load_dump_snapshot(path: Path) -> DumpSnapshot:
     try:
         records: dict[str, Path] = {}
         identities: dict[str, tuple[int, str]] = {}
-        from dumpit_tool.cold_levels import is_cold_metadata_path
         with stream:
             for name, size, sha256 in reader.files():
-                if is_cold_metadata_path(name):
-                    continue
                 spooled = Path(temporary.name) / f"payload-{len(records)}.bin"
                 with spooled.open("wb") as output:
                     _materialize_cold_payload(reader, name, size, sha256, output)
@@ -6088,7 +6036,6 @@ class DumpItApp(tk.Tk):
             export_format=export_format,
             compression=compression,
             zip_level=zip_level,
-            cold_level=None,
             add_timestamp=add_timestamp,
             keep_old=keep_old,
             keep_original_extension=keep_cold_extension,
@@ -6116,7 +6063,6 @@ class DumpItApp(tk.Tk):
             export_format=export_format,
             compression=compression,
             zip_level=zip_level,
-            cold_level=None,
             add_timestamp=add_timestamp,
             keep_old=keep_old,
             keep_original_extension=keep_cold_extension,
@@ -8581,7 +8527,6 @@ class DumpItApp(tk.Tk):
                     cold_keep_extension=(self._cp[self._sec_ci(self._profile_section(name)) or self._profile_section(name)]
                                          .getboolean("cold_keep_extension", fallback=False)
                                          if vars(self).get("_cp") is not None else False),
-                    cold_level=None,
                 )
                 cleanup_msg = ""
                 if add_timestamp:

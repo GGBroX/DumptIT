@@ -47,7 +47,6 @@ class ExportJob:
     export_format: str
     compression: str
     zip_level: int
-    cold_level: str | None
     add_timestamp: bool
     keep_old: int
     keep_original_extension: bool

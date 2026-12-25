@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 from exporter_gui import (
     DumpItApp, EXPORT_COMPRESSION_VALUES, EXPORT_COMPRESSION_DUMP,
-    EXPORT_COMPRESSION_COLD, EXPORT_COMPRESSION_ZIP, COLD_LEVEL_OPTIONS,
+    EXPORT_COMPRESSION_COLD, EXPORT_COMPRESSION_ZIP,
     normalize_export_compression,
 )
 
@@ -14,7 +14,7 @@ def test_legacy_dump_is_readable_but_not_visible_for_new_exports():
     assert normalize_export_compression('xz', strict=True) == 'zip'
 
 
-def test_ui_contextual_selectors_and_cold_level_persistence(tmp_path, monkeypatch):
+def test_ui_contextual_selectors_and_cold_choice_persistence(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'config'))
     with patch('exporter_gui.messagebox.showinfo'), patch('exporter_gui.messagebox.showerror'):
         app = DumpItApp()
@@ -23,11 +23,9 @@ def test_ui_contextual_selectors_and_cold_level_persistence(tmp_path, monkeypatc
             app.update_idletasks()
             assert not app._export_format_control.winfo_manager()
             assert not app._zip_level_control.winfo_manager()
-            assert app._cold_level_control.winfo_manager() == 'grid'
-            assert app.cold_level.get() == 'L5'
-            app.cold_level.set(COLD_LEVEL_OPTIONS[1])
-            app._on_cold_level_selected()
-            assert app.cold_level.get() == 'L4'
+            assert app._cold_controls.winfo_manager()
+            assert not app.cold_keep_extension.get()
+            app.cold_keep_extension.set(True)
             assert app._save_config(silent=True)
             profile = app._active_profile
         finally:
@@ -37,12 +35,12 @@ def test_ui_contextual_selectors_and_cold_level_persistence(tmp_path, monkeypatc
         try:
             assert app._active_profile == profile
             assert app.export_compression.get() == 'cold'
-            assert app.cold_level.get() == 'L4'
+            assert app.cold_keep_extension.get()
             app.export_compression.set(EXPORT_COMPRESSION_ZIP)
             app.update_idletasks()
             assert app._export_format_control.winfo_manager() == 'grid'
             assert app._zip_level_control.winfo_manager() == 'grid'
-            assert not app._cold_level_control.winfo_manager()
+            assert not app._cold_controls.winfo_manager()
             assert app._save_config(silent=True)
         finally:
             app.destroy()
